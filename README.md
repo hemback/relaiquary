@@ -4,7 +4,9 @@ SPDX-License-Identifier: Apache-2.0
 -->
 # Relaiquary
 
-![Relaiquary Logo](assets/relaiquary_icon.svg)
+<p>
+  <img src="assets/relaiquary_icon.svg" alt="Relaiquary Logo" width="110" height="110">
+</p>
 
 Relaiquary is a local, privacy-first AI journaling application. It combines plaintext Markdown journaling with local vector search, automatic psychological syntheses, and a 2D map of your thoughts—all running on your own hardware or private server with no cloud dependencies.
 
@@ -83,9 +85,9 @@ Because `.gguf` model files are not included in the repository, you will see an 
    Relaiquary's vector database is configured specifically for 768-dimensional embeddings from `nomic-embed-text-v1.5`.
 
 2. **Chat Model (Local or Remote Server):**
-   Download any instruction-tuned `.gguf` model that fits your GPU's VRAM (for example, Gemma, Llama 3, or Qwen), or configure an external `llama-server` URL in **Sanctum Forge**.
+   Download any instruction-tuned `.gguf` model that fits your GPU's VRAM (for example, Gemma, Llama 3, or Qwen), or configure an external `llama-server` URL in **Settings**.
 
-Place `.gguf` files in `<your_vault>/models/` (or select a different models folder in **Sanctum Forge**), choose your models and prompt format preset, and click **Save & Apply Configuration**.
+Place `.gguf` files in `<your_vault>/models/` (or select a different models folder in **Settings**), choose your models and prompt format preset, and click **Save & Apply Configuration**.
 
 
 ## Vault Folder Structure
@@ -100,7 +102,7 @@ your_vault_folder/
 └── models/           # Default folder for .gguf models
 ```
 
-To back up your journal, copy your Vault folder. If you ever edit or add `.md` files in `entries/` outside the app, click **Sync Vault Index** in **The Vault** tab to rebuild the database index from disk.
+To back up your journal, copy your Vault folder. If you ever edit or add `.md` files in `entries/` outside the app, click **Reindex** in **Sanctum** tab to rebuild the database index from disk.
 
 
 ## License

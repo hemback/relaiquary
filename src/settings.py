@@ -154,7 +154,7 @@ class SettingsPage(QWidget):
         # CARD 1: STORAGE & VAULT PATHS
         # ==========================================
         storage_card, storage_layout = self._create_section_card(
-            "I. Reliquary Vault & Model Sanctum",
+            "I. Vault & Model Directories",
             "External storage directories for your plaintext entries, SQLite vector database, and GGUF weights.",
         )
         storage_form = QFormLayout()
@@ -185,7 +185,7 @@ class SettingsPage(QWidget):
         # CARD 2: CORE DATA, MODELS & TEMPERATURES
         # ==========================================
         engine_card, engine_layout = self._create_section_card(
-            "II. Intelligence & Inference Engine",
+            "II. Models & Inference Engine",
             "Select your embedding and chat models, backend mode, retrieval depth, and generation creativity.",
         )
         engine_form = QFormLayout()
@@ -241,7 +241,7 @@ class SettingsPage(QWidget):
         # CARD 3: CONTEXT LENGTH SETTINGS
         # ==========================================
         ctx_card, ctx_layout = self._create_section_card(
-            "III. Temporal Horizon Context Budgets",
+            "III. Context Budgets",
             "Maximum token context windows (prompt + response) allocated per divination horizon and chat.",
         )
         ctx_form = QFormLayout()
@@ -275,7 +275,7 @@ class SettingsPage(QWidget):
         # CARD 4: MODEL PROMPT & TURN FORMATTING
         # ==========================================
         prompt_card, prompt_layout = self._create_section_card(
-            "IV. Liturgical Prompt Formatting & Control Tokens",
+            "IV. Prompt Formatting & Delimiters",
             "Configure turn delimiters and stop tokens to match your active instruction-tuned model family.",
         )
         prompt_form = QFormLayout()
@@ -322,7 +322,7 @@ class SettingsPage(QWidget):
         # CARD 5: OUTPUT SANITIZATION REGEXES
         # ==========================================
         regex_card, regex_layout = self._create_section_card(
-            "V. Thought Purification & Output Sanitization",
+            "V. Output Sanitization",
             "Regex patterns stripped from AI outputs. Supports (?s) for multi-line reasoning blocks (<think>...</think>).",
         )
 
@@ -361,9 +361,9 @@ class SettingsPage(QWidget):
         footer_hint.setObjectName("PageSubtitle")
 
         # Double '&&' escapes Qt's mnemonic shortcut parser so '&' displays literally
-        self.save_settings_btn = QPushButton("  Save && Apply Configuration")
+        self.save_settings_btn = QPushButton("  Save && Apply")
         self.save_settings_btn.setObjectName("GoldButton")
-        self.save_settings_btn.setIcon(icons.get_icon("seal", theme.BG_ABYSS, 15))
+        self.save_settings_btn.setIcon(icons.get_icon("check", theme.GOLD_BRIGHT, 15))
         self.save_settings_btn.setIconSize(QSize(15, 15))
         self.save_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_settings_btn.clicked.connect(self.save_settings)
@@ -554,6 +554,6 @@ class SettingsPage(QWidget):
 
         QMessageBox.information(
             self,
-            "Sanctum Configuration Saved",
+            "Settings Saved",
             f"Settings saved to:\n{config.get_config_file()}\n\nThe Vault and AI Engine have been updated.",
         )

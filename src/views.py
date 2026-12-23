@@ -657,9 +657,9 @@ class WritePage(QWidget):
         self.cancel_edit_btn.setVisible(False)
         self.cancel_edit_btn.clicked.connect(self.cancel_edit_requested.emit)
 
-        self.save_btn = QPushButton("  Seal into Relaiquary")
+        self.save_btn = QPushButton("  Save Entry")
         self.save_btn.setObjectName("GoldButton")
-        self.save_btn.setIcon(icons.get_icon("seal", theme.BG_ABYSS, 15))
+        self.save_btn.setIcon(icons.get_icon("check", theme.GOLD_BRIGHT, 15))
         self.save_btn.setIconSize(QSize(15, 15))
         self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_btn.clicked.connect(self._on_save_clicked)
@@ -694,7 +694,7 @@ class WritePage(QWidget):
         self.tags_input.clear()
         self.editor.clear()
         self.mode_status_label.setText("New Inscription")
-        self.save_btn.setText("  Seal into Relaiquary")
+        self.save_btn.setText("  Save Inscription")
         self.cancel_edit_btn.setVisible(False)
         self.editor.setFocus()
 
@@ -717,7 +717,7 @@ class WritePage(QWidget):
         # Lock the date picker so the entry's date cannot be modified on edit
         self.date_picker.setEnabled(False)
         self.mode_status_label.setText(f"Editing Relic  •  {date_part or filename}")
-        self.save_btn.setText("  Reforge Relic")
+        self.save_btn.setText("  Update Inscription")
         self.cancel_edit_btn.setVisible(True)
 
 
@@ -891,7 +891,7 @@ class InsightsPage(QWidget):
         self.chat_input.setPlaceholderText("Ask the Reliquary a question about your past...")
         self.chat_send_btn = QPushButton("  Inquire")
         self.chat_send_btn.setObjectName("GoldButton")
-        self.chat_send_btn.setIcon(icons.get_icon("send", theme.BG_ABYSS, 14))
+        self.chat_send_btn.setIcon(icons.get_icon("send", theme.GOLD_BRIGHT, 14))
         self.chat_send_btn.setIconSize(QSize(14, 14))
         self.chat_send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
@@ -1029,7 +1029,7 @@ class ArchivePage(QWidget):
         root_layout.setSpacing(0)
 
         # --- Top Banner with Copper-Bronze Sync Button ---
-        self.sync_btn = QPushButton("  Sync Vault Index")
+        self.sync_btn = QPushButton("  Reindex")
         self.sync_btn.setObjectName("RelicToolButton")
         self.sync_btn.setIcon(icons.get_icon("refresh", theme.BRONZE_BRIGHT, 14))
         self.sync_btn.setIconSize(QSize(14, 14))
@@ -1038,7 +1038,7 @@ class ArchivePage(QWidget):
         self.sync_btn.clicked.connect(self.sync_requested.emit)
 
         banner = _create_page_banner(
-            "The Vault & Psychic Map",
+            "Sanctum & Psychic Map",
             "Explore the 2D constellation of your thoughts and browse inscribed relics.",
             self.sync_btn,
         )
@@ -1178,7 +1178,7 @@ class ArchivePage(QWidget):
         preview_header.addWidget(self.delete_btn)
 
         self.preview_text = _create_relic_browser(
-            "Select a relic from the Vault or click a node in the Psychic Map to inspect..."
+            "Select a relic from the Sanctum or click a node in the Psychic Map to inspect..."
         )
 
         preview_layout.addLayout(preview_header)

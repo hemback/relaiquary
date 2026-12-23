@@ -96,13 +96,13 @@ class LocalChatBackend:
         if not model_name:
             raise FileNotFoundError(
                 "No local chat model is selected.\n\n"
-                "Place a .gguf chat model in your Models folder and select it in Sanctum Forge, "
+                "Place a .gguf chat model in your Models folder and select it in Settings, "
                 "or switch to the 'server' backend."
             )
         if not os.path.isfile(model_path):
             raise FileNotFoundError(
                 f"Chat model not found at:\n{model_path}\n\n"
-                "Place a .gguf chat model in your Models folder and select it in Sanctum Forge, "
+                "Place a .gguf chat model in your Models folder and select it in Settings, "
                 "or switch to the 'server' backend."
             )
 

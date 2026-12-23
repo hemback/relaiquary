@@ -136,7 +136,7 @@ class RelaiquaryApp(QMainWindow):
 
         title_col = QVBoxLayout()
         title_col.setSpacing(2)
-        app_title = QLabel("RELAIQUARY")
+        app_title = QLabel("Relaiquary")
         app_title.setObjectName("AppTitle")
         app_sub = QLabel("MEMORY SANCTUM")
         app_sub.setObjectName("AppSubtitle")
@@ -157,8 +157,8 @@ class RelaiquaryApp(QMainWindow):
         # --- Navigation Buttons ---
         self.nav_write = QPushButton("  Inscribe")
         self.nav_insights = QPushButton("  Divinations")
-        self.nav_archive = QPushButton("  The Vault")
-        self.nav_settings = QPushButton("  Sanctum Forge")
+        self.nav_archive = QPushButton("  Sanctum")
+        self.nav_settings = QPushButton("  Settings")
 
         self.nav_specs = [
             (self.nav_write, "quill"),
@@ -260,7 +260,7 @@ class RelaiquaryApp(QMainWindow):
             choose_btn = msg.addButton("Choose Vault Folder...", QMessageBox.ButtonRole.ActionRole)
             choose_btn.setIcon(icons.get_icon("folder", theme.BRONZE_BRIGHT, 14))
             init_btn = msg.addButton("Initialize New Vault Here", QMessageBox.ButtonRole.YesRole)
-            init_btn.setIcon(icons.get_icon("seal", theme.GOLD_PRIMARY, 14))
+            init_btn.setIcon(icons.get_icon("check", theme.GOLD_PRIMARY, 14))
             quit_btn = msg.addButton("Quit", QMessageBox.ButtonRole.RejectRole)
             quit_btn.setIcon(icons.get_icon("close", theme.CRIMSON_TEXT, 14))
 

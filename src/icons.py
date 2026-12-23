@@ -127,6 +127,7 @@ _ICON_PATHS: dict[str, str] = {
     ),
     "chevron_left": '<polyline points="15 18 9 12 15 6"/>',
     "chevron_right": '<polyline points="9 18 15 12 9 6"/>',
+    "check": '<polyline points="20 6 9 17 4 12"/>',
 }
 
 _PIXMAP_CACHE: dict[tuple[str, str, int], QPixmap] = {}

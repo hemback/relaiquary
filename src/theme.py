@@ -221,9 +221,9 @@ def get_stylesheet() -> str:
     QLabel#AppTitle {{
         color: {GOLD_PRIMARY};
         font-family: 'Georgia', 'Garamond', 'Noto Serif', serif;
-        font-size: 17px;
+        font-size: 19px;
         font-weight: bold;
-        letter-spacing: 2px;
+        letter-spacing: 0.6px;
     }}
     QLabel#AppSubtitle {{
         color: {SILVER_MUTED};
@@ -361,31 +361,27 @@ def get_stylesheet() -> str:
         border: 1px solid {SILVER_SUBTLE};
     }}
 
-    /* Primary Sacred Action Button (Gold) */
+   /* Primary Action Button (Dark Burnished Gold — matches obsidian sanctum UI) */
     QPushButton#GoldButton {{
-        background-color: qlineargradient(
-            x1: 0, y1: 0, x2: 0, y2: 1,
-            stop: 0 {GOLD_PRIMARY},
-            stop: 1 {GOLD_BURNISHED}
-        );
-        color: {BG_ABYSS};
-        border: 1px solid {GOLD_BRIGHT};
+        background-color: {GOLD_TINT};
+        color: {GOLD_BRIGHT};
+        border: 1px solid {GOLD_PRIMARY};
         border-radius: 6px;
-        padding: 9px 18px;
+        padding: 8px 18px;
         font-size: 13px;
         font-weight: bold;
     }}
     QPushButton#GoldButton:hover {{
-        background-color: qlineargradient(
-            x1: 0, y1: 0, x2: 0, y2: 1,
-            stop: 0 {GOLD_BRIGHT},
-            stop: 1 {GOLD_PRIMARY}
-        );
-        border: 1px solid #FFFFFF;
-        color: {BG_ABYSS};
+        background-color: #3D3114;
+        border: 1px solid {GOLD_BRIGHT};
+        color: #FFF7D6;
+    }}
+    QPushButton#GoldButton:pressed {{
+        background-color: #1F190A;
+        border: 1px solid {GOLD_BURNISHED};
     }}
     QPushButton#GoldButton:disabled {{
-        background-color: {BG_ELEVATED};
+        background-color: {BG_SANCTUM};
         color: {SILVER_MUTED};
         border: 1px solid {SILVER_SUBTLE};
     }}
