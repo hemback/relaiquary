@@ -1,6 +1,8 @@
 # Copyright (c) 2026 Hemback (hemback.com)
 # SPDX-License-Identifier: Apache-2.0
 
+import time
+
 import numpy as np
 import umap
 from PySide6.QtCore import QMutex, QThread, QWaitCondition, Signal
@@ -409,11 +411,15 @@ class MapEngine(QThread):
 
     def run(self):
         try:
+            t0 = time.perf_counter()
             print("Map Engine: Calculating 2D UMAP projection...")
             data = db.get_all_vectors_and_metadata()
 
             # UMAP requires n_neighbors >= 2 (at least 3 data points)
             if len(data) < 3:
+                print(
+                    f"Map Engine: Skipped projection ({len(data)} fragments indexed; at least 3 required)."
+                )
                 self.umap_ready.emit([])
                 return
 
@@ -446,6 +452,11 @@ class MapEngine(QThread):
                     }
                 )
 
+            elapsed = time.perf_counter() - t0
+            print(
+                f"Map Engine: 2D UMAP projection complete "
+                f"({len(mapped_data)} fragments mapped in {elapsed:.2f}s)."
+            )
             self.umap_ready.emit(mapped_data)
         except Exception as e:
             self.error_signal.emit(f"Map Generation Error: {e}")

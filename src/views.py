@@ -1244,6 +1244,7 @@ class ArchivePage(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.preview_data = None
+        self._preview_mode: str = "none"  # "none", "fragment", or "full"
         self.current_map_data = []
         self.last_selected_node_id = None
         self.loading_step = 0
@@ -1337,6 +1338,13 @@ class ArchivePage(QWidget):
         self.vector_map.hideAxis("left")
         self.vector_map.hideAxis("bottom")
         self.vector_map.setAspectLocked(True)
+
+        
+        # Disable pyqtgraph's built-in scientific plot/export right-click menus
+        self.vector_map.setMenuEnabled(False)
+        self.vector_map.getViewBox().setMenuEnabled(False)
+        self.vector_map.scene().contextMenu = []
+
         self.vector_map.setStyleSheet(
             f"border: 1px solid {theme.SILVER_SUBTLE}; border-radius: 6px;"
         )
@@ -1384,6 +1392,7 @@ class ArchivePage(QWidget):
         self.map_scatter.setZValue(4)
         self.map_scatter.sigClicked.connect(self._on_map_node_clicked)
         self.vector_map.addItem(self.map_scatter)
+        self.vector_map.scene().sigMouseClicked.connect(self._on_map_scene_clicked)
 
         self.map_stack.addWidget(self.loading_label)
         self.map_stack.addWidget(self.vector_map)
@@ -1672,10 +1681,7 @@ class ArchivePage(QWidget):
         if not self.current_map_data:
             return
 
-        has_selection = bool(selected_filename)
-        nebula_alpha = 7 if has_selection else 11
-        nebula_brush = pg.mkBrush(155, 174, 206, nebula_alpha)
-        dim_factor = 0.52 if has_selection else 1.0
+        nebula_brush = pg.mkBrush(155, 174, 206, 9)
 
         nebula_spots = []
         glow_spots = []
@@ -1688,7 +1694,6 @@ class ArchivePage(QWidget):
             pos = (item["x"], item["y"])
             recency = item.get("recency", 0.75)
 
-            # Soft background nebula mist (accumulates cleanly in dense clusters)
             nebula_spots.append({
                 "pos": pos,
                 "size": 24,
@@ -1751,7 +1756,7 @@ class ArchivePage(QWidget):
                 r = int(136 + 74 * recency)
                 g = int(148 + 74 * recency)
                 b = int(170 + 70 * recency)
-                alpha = int((85 + 105 * recency) * dim_factor)
+                alpha = int(85 + 105 * recency)
                 star_size = 4.6 + 1.8 * recency
                 base_spots.append({
                     "pos": pos,
@@ -1795,6 +1800,7 @@ class ArchivePage(QWidget):
             node_data = clicked_nodes[0]
 
         self.last_selected_node_id = node_data.get("node_id")
+        self._preview_mode = "fragment"
 
         self.refresh_map_colors(
             selected_filename=node_data["filename"],
@@ -1823,6 +1829,32 @@ class ArchivePage(QWidget):
                 self.preview_data = entry_data
                 break
 
+    def clear_selection(self):
+        """Clears the active selection across the Vault list, preview pane, and Psychic Map."""
+        self.preview_data = None
+        self._preview_mode = "none"
+        self.last_selected_node_id = None
+        self.archive_list.clearSelection()
+        self.archive_list.setCurrentItem(None)
+        self.preview_text.clear()
+        self.preview_title_lbl.setText("Relic Inspection")
+        self.refresh_map_colors()
+
+    def _on_map_scene_clicked(self, event):
+        """Deselects everything when left-clicking empty space inside the Psychic Map."""
+        if event.button() != Qt.MouseButton.LeftButton:
+            return
+        if not self.current_map_data or self.preview_data is None:
+            return
+
+        vb = self.vector_map.getViewBox()
+        if not vb.sceneBoundingRect().contains(event.scenePos()):
+            return
+
+        local_pos = self.map_scatter.mapFromScene(event.scenePos())
+        if len(self.map_scatter.pointsAt(local_pos)) == 0:
+            self.clear_selection()
+
     # --- VAULT LIST OPERATIONS ---
     def _filter_archive_list(self, query: str):
         """Filters the archive list items in real time without altering selection state."""
@@ -1835,6 +1867,8 @@ class ArchivePage(QWidget):
         self.archive_list.clear()
         self.preview_text.clear()
         self.preview_data = None
+        self._preview_mode = "none"
+        self.last_selected_node_id = None
         self.preview_title_lbl.setText("Relic Inspection")
         self.entry_count_lbl.setText(f"{len(entries)} relics")
 
@@ -1856,12 +1890,24 @@ class ArchivePage(QWidget):
                 break
 
     def _on_list_item_clicked(self, item: QListWidgetItem):
-        self.preview_data = item.data(Qt.ItemDataRole.UserRole)
+        clicked_data = item.data(Qt.ItemDataRole.UserRole)
+        clicked_filename = clicked_data["filename"]
+        is_same_entry = bool(
+            self.preview_data and self.preview_data["filename"] == clicked_filename
+        )
+
+        # Clicking the already-selected entry while viewing the full relic deselects it.
+        # If currently viewing only a map fragment, the first click promotes it to the full relic.
+        if is_same_entry and self._preview_mode == "full":
+            self.clear_selection()
+            return
+
+        self.preview_data = clicked_data
+        self._preview_mode = "full"
         self.last_selected_node_id = None
-        filename = self.preview_data["filename"]
         header_label = self._format_node_label(self.preview_data)
         self.preview_title_lbl.setText(header_label)
-        self.refresh_map_colors(selected_filename=filename)
+        self.refresh_map_colors(selected_filename=clicked_filename)
         self.entry_selected.emit(self.preview_data)
 
     def set_preview_content(self, content: str):

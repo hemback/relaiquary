@@ -1,6 +1,6 @@
 # Copyright (c) 2026 Hemback (hemback.com)
 # SPDX-License-Identifier: Apache-2.0
-
+import re
 import sys
 import threading
 from collections import deque
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
 import icons
 import theme
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 class StreamTee:
     """
@@ -193,7 +194,8 @@ class ConsoleManager(QObject):
 
     def record(self, stream_name: str, text: str):
         """Splits incoming text into line-timestamped tokens and broadcasts to listeners."""
-        normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+        clean_text = _ANSI_ESCAPE_RE.sub("", text)
+        normalized = clean_text.replace("\r\n", "\n").replace("\r", "\n")
         parts = normalized.splitlines(keepends=True)
 
         with self._lock:
