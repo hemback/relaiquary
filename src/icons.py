@@ -4,7 +4,8 @@
 # Icon attribution:
 # Most 24x24 stroke-based SVG primitives below (`quill`, `settings`, `seal`,
 # `refresh`, `folder`, `edit`, `trash`, `close`, `search`, `send`, `grid`,
-# `moon`, `sun`, `compass`, `undo`) are adapted from Feather Icons:
+# `moon`, `sun`, `compass`, `undo`, `calendar`, `chevron_left`,
+# `chevron_right`, `check`, `terminal`, `copy`) are adapted from Feather Icons:
 #   Copyright (c) 2013-2023 Cole Bemis (https://feathericons.com)
 #   Licensed under the MIT License (see NOTICE for full license text).
 # Remaining primitives (`sparkles`, `vault`, `spark`, `scroll`) are original
@@ -128,6 +129,14 @@ _ICON_PATHS: dict[str, str] = {
     "chevron_left": '<polyline points="15 18 9 12 15 6"/>',
     "chevron_right": '<polyline points="9 18 15 12 9 6"/>',
     "check": '<polyline points="20 6 9 17 4 12"/>',
+    "terminal": (
+        '<polyline points="4 17 10 11 4 5"/>'
+        '<line x1="12" y1="19" x2="20" y2="19"/>'
+    ),
+    "copy": (
+        '<rect x="9" y="9" width="13" height="13" rx="2" ry="2"/>'
+        '<path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/>'
+    ),
 }
 
 _PIXMAP_CACHE: dict[tuple[str, str, int], QPixmap] = {}
@@ -174,7 +183,8 @@ def get_icon(name: str, color: str, size: int = 16) -> QIcon:
 
     icon = QIcon(get_pixmap(name, color, size))
     _ICON_CACHE[key] = icon
-    return icon 
+    return icon
+
 
 def render_svg_file_pixmap(svg_path: str, size: int, dpr: int = 2) -> QPixmap:
     """Renders an external SVG file cleanly via a zeroed ARGB32_Premultiplied QImage."""

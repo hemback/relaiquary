@@ -344,7 +344,8 @@ def get_stylesheet() -> str:
         color: {BRONZE_BRIGHT};
         border: 1px solid {BRONZE_PRIMARY};
         border-radius: 6px;
-        padding: 7px 14px;
+        padding: 8px 16px;
+        font-size: 13px;
         font-weight: 600;
     }}
     QPushButton:hover {{
@@ -361,7 +362,7 @@ def get_stylesheet() -> str:
         border: 1px solid {SILVER_SUBTLE};
     }}
 
-   /* Primary Action Button (Dark Burnished Gold — matches obsidian sanctum UI) */
+    /* Primary Action Button (Dark Burnished Gold — matches obsidian sanctum UI) */
     QPushButton#GoldButton {{
         background-color: {GOLD_TINT};
         color: {GOLD_BRIGHT};
@@ -400,6 +401,16 @@ def get_stylesheet() -> str:
         background-color: {BRONZE_PRIMARY};
         color: {SILVER_BRIGHT};
         border: 1px solid {BRONZE_BRIGHT};
+    }}
+    QPushButton#RelicToolButton[active="true"] {{
+        background-color: {GOLD_TINT};
+        color: {GOLD_BRIGHT};
+        border: 1px solid {GOLD_PRIMARY};
+    }}
+    QPushButton#RelicToolButton[active="true"]:hover {{
+        background-color: #3D3114;
+        color: #FFF7D6;
+        border: 1px solid {GOLD_BRIGHT};
     }}
 
     /* Horizon Tab / Pill Buttons */
@@ -535,17 +546,6 @@ def get_stylesheet() -> str:
     QCalendarWidget QAbstractItemView:disabled {{
         color: {SILVER_BORDER};
     }}
-    
-    QCalendarWidget QWidget {{
-        background-color: {BG_SURFACE};
-        color: {SILVER_PRIMARY};
-    }}
-    QCalendarWidget QAbstractItemView:enabled {{
-        background-color: {BG_ABYSS};
-        color: {SILVER_PRIMARY};
-        selection-background-color: {BRONZE_PRIMARY};
-        selection-color: {SILVER_BRIGHT};
-    }}
 
     QTextEdit#ManuscriptEditor {{
         background-color: #101216;
@@ -564,6 +564,19 @@ def get_stylesheet() -> str:
         border: 1px solid {SILVER_SUBTLE};
         border-radius: 6px;
         padding: 6px;
+    }}
+    QPlainTextEdit#ConsoleOutput {{
+        background-color: #0B0C0F;
+        color: {SILVER_PRIMARY};
+        border: 1px solid {SILVER_SUBTLE};
+        border-radius: 6px;
+        padding: 10px 12px;
+        font-family: 'JetBrains Mono', 'Fira Code', 'Cascadia Mono', 'Consolas', monospace;
+        font-size: 12px;
+    }}
+    QPlainTextEdit#ConsoleOutput:focus {{
+        border: 1px solid {SILVER_BORDER};
+        background-color: #0B0C0F;
     }}
 
     /* --- ComboBox Dropdowns --- */

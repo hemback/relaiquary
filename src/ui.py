@@ -4,9 +4,9 @@
 import os
 import sys
 
-from PySide6.QtCore import QSize, Qt
-from PySide6.QtGui import QPixmap
+from PySide6.QtCore import QEvent, QSize, Qt, QTimer
 from PySide6.QtWidgets import (
+    QApplication,
     QFileDialog,
     QFrame,
     QHBoxLayout,
@@ -23,6 +23,7 @@ import config
 import db
 import icons
 import theme
+from console import ConsolePage
 from controller import AppController
 from engine import AIEngine, MapEngine
 from settings import SettingsPage
@@ -32,13 +33,29 @@ from views import ArchivePage, InsightsPage, WritePage
 class RelaiquaryApp(QMainWindow):
     """
     Main application window that coordinates navigation, background threads,
-    and communication between decoupled UI views and the AppController.
+    layout persistence, draft preservation, and communication between decoupled
+    UI views and the AppController.
     """
 
-    def __init__(self):
+    PAGE_WRITE = 0
+    PAGE_INSIGHTS = 1
+    PAGE_ARCHIVE = 2
+    PAGE_CONSOLE = 3
+    PAGE_SETTINGS = 4
+
+    def __init__(self, console_manager=None):
+        self._layout_loaded = False
         super().__init__()
-        self.setWindowTitle("Relaiquary — Memory Sanctum")
-        self.resize(1220, 840)
+        self.setWindowTitle("Relaiquary")
+        self.console_manager = console_manager
+
+        # Layout persistence state
+        self._saved_window_size = list(config.DEFAULT_UI_LAYOUT["window_size"])
+        self._saved_window_maximized = bool(config.DEFAULT_UI_LAYOUT["window_maximized"])
+        self._layout_save_timer = QTimer(self)
+        self._layout_save_timer.setSingleShot(True)
+        self._layout_save_timer.setInterval(500)
+        self._layout_save_timer.timeout.connect(self._persist_ui_layout)
 
         # 1. Verify Vault is unlocked/mounted and load <VAULT_DIR>/config.json
         self._ensure_vault_ready_or_prompt()
@@ -47,6 +64,7 @@ class RelaiquaryApp(QMainWindow):
 
         # Application State
         self.current_file_path = None
+        self._stashed_new_draft = None
         self.chat_history_md = ""
         self.current_insights = {
             "entry": "",
@@ -78,11 +96,13 @@ class RelaiquaryApp(QMainWindow):
         self.page_write = WritePage()
         self.page_insights = InsightsPage()
         self.page_archive = ArchivePage()
+        self.page_console = ConsolePage(console_manager=self.console_manager)
         self.page_settings = SettingsPage()
 
         self.stack.addWidget(self.page_write)
         self.stack.addWidget(self.page_insights)
         self.stack.addWidget(self.page_archive)
+        self.stack.addWidget(self.page_console)
         self.stack.addWidget(self.page_settings)
 
         # 3. Wire View Signals
@@ -90,27 +110,34 @@ class RelaiquaryApp(QMainWindow):
         self.page_write.cancel_edit_requested.connect(self.cancel_edit)
         self.page_insights.chat_submitted.connect(self.send_chat_message)
         self.page_insights.regenerate_requested.connect(self.regenerate_insight)
+        self.page_insights.layout_changed.connect(self._schedule_layout_save)
         self.page_archive.sync_requested.connect(self.rebuild_database)
         self.page_archive.entry_selected.connect(self.preview_entry)
         self.page_archive.edit_requested.connect(self.edit_entry)
         self.page_archive.delete_requested.connect(self.delete_entry)
+        self.page_archive.layout_changed.connect(self._schedule_layout_save)
         self.page_settings.settings_saved.connect(self.apply_saved_settings)
 
         # 4. Wire Sidebar Navigation
-        self.nav_write.clicked.connect(lambda: self.switch_page(0))
-        self.nav_insights.clicked.connect(lambda: self.switch_page(1))
-        self.nav_archive.clicked.connect(lambda: self.switch_page(2))
-        self.nav_settings.clicked.connect(lambda: self.switch_page(3))
+        self.nav_write.clicked.connect(lambda: self.switch_page(self.PAGE_WRITE))
+        self.nav_insights.clicked.connect(lambda: self.switch_page(self.PAGE_INSIGHTS))
+        self.nav_archive.clicked.connect(lambda: self.switch_page(self.PAGE_ARCHIVE))
+        self.nav_console.clicked.connect(lambda: self.switch_page(self.PAGE_CONSOLE))
+        self.nav_settings.clicked.connect(lambda: self.switch_page(self.PAGE_SETTINGS))
 
         main_layout.addWidget(self.sidebar)
         main_layout.addWidget(self.stack, stretch=1)
+
+        # Restore saved window geometry and splitter proportions before showing
+        self._apply_ui_layout_from_config(apply_window_geometry=True)
+        self._layout_loaded = True
 
         # Start AI Engine after UI widgets exist so startup status renders live
         self._start_new_ai_engine()
 
         # Initial Boot Sequence: Load cached insights or generate missing ones
         self.refresh_archive()
-        self.switch_page(0)
+        self.switch_page(self.PAGE_WRITE)
         self.load_or_generate_insights()
 
     def _build_sidebar(self) -> QFrame:
@@ -158,12 +185,14 @@ class RelaiquaryApp(QMainWindow):
         self.nav_write = QPushButton("  Inscribe")
         self.nav_insights = QPushButton("  Divinations")
         self.nav_archive = QPushButton("  Sanctum")
+        self.nav_console = QPushButton("  Console")
         self.nav_settings = QPushButton("  Settings")
 
         self.nav_specs = [
             (self.nav_write, "quill"),
             (self.nav_insights, "sparkles"),
             (self.nav_archive, "vault"),
+            (self.nav_console, "terminal"),
             (self.nav_settings, "settings"),
         ]
 
@@ -285,6 +314,100 @@ class RelaiquaryApp(QMainWindow):
                 sys.exit(0)
 
     # ==========================================
+    # WINDOW & SPLITTER LAYOUT PERSISTENCE
+    # ==========================================
+    def _apply_ui_layout_from_config(self, apply_window_geometry: bool = True):
+        """Applies saved window dimensions and splitter proportions from config.settings."""
+        layout = config.settings.get("UI_LAYOUT", config.DEFAULT_UI_LAYOUT)
+        if not isinstance(layout, dict):
+            layout = config.DEFAULT_UI_LAYOUT
+
+        prev_loaded = self._layout_loaded
+        self._layout_loaded = False
+        try:
+            if apply_window_geometry:
+                raw_size = layout.get("window_size", config.DEFAULT_UI_LAYOUT["window_size"])
+                w, h = 1220, 840
+                if isinstance(raw_size, (list, tuple)) and len(raw_size) == 2:
+                    try:
+                        w, h = int(raw_size[0]), int(raw_size[1])
+                    except (TypeError, ValueError):
+                        w, h = 1220, 840
+
+                screen = self.screen() or QApplication.primaryScreen()
+                if screen is not None:
+                    avail = screen.availableGeometry()
+                    w = max(860, min(w, avail.width()))
+                    h = max(600, min(h, avail.height()))
+                else:
+                    w = max(860, w)
+                    h = max(600, h)
+
+                self._saved_window_size = [w, h]
+                self._saved_window_maximized = bool(layout.get("window_maximized", False))
+
+                self.resize(w, h)
+                if self._saved_window_maximized:
+                    self.setWindowState(self.windowState() | Qt.WindowState.WindowMaximized)
+                else:
+                    self.setWindowState(self.windowState() & ~Qt.WindowState.WindowMaximized)
+
+            self.page_insights.apply_layout_state(layout)
+            self.page_archive.apply_layout_state(layout)
+        finally:
+            self._layout_loaded = prev_loaded
+
+    def _collect_ui_layout(self) -> dict:
+        """Gathers the latest valid window geometry and page splitter layouts."""
+        layout = {
+            "window_size": list(self._saved_window_size),
+            "window_maximized": bool(self._saved_window_maximized),
+        }
+        layout.update(self.page_insights.get_layout_state())
+        layout.update(self.page_archive.get_layout_state())
+        return layout
+
+    def _schedule_layout_save(self):
+        if self._layout_loaded:
+            self._layout_save_timer.start()
+
+    def _persist_ui_layout(self):
+        config.save_ui_layout(self._collect_ui_layout())
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if getattr(self, "_layout_loaded", False) and not self.isMaximized() and not self.isMinimized():
+            self._saved_window_size = [self.width(), self.height()]
+            self._schedule_layout_save()
+
+    def changeEvent(self, event):
+        super().changeEvent(event)
+        if getattr(self, "_layout_loaded", False) and event.type() == QEvent.Type.WindowStateChange:
+            if not self.isMinimized():
+                self._saved_window_maximized = self.isMaximized()
+                self._schedule_layout_save()
+
+    # ==========================================
+    # DRAFT & EDIT STATE HELPERS
+    # ==========================================
+    def _has_any_unsaved_work(self) -> bool:
+        """Returns True if there is an unsaved new draft, dirty edit, or stashed new draft."""
+        return (
+            self.page_write.has_unsaved_new_draft()
+            or self.page_write.has_unsaved_edit_changes()
+            or (self._stashed_new_draft is not None)
+        )
+
+    def _restore_draft_or_prep_new(self):
+        """Restores a stashed new-entry draft if one exists; otherwise prepares a clean form."""
+        if self._stashed_new_draft is not None:
+            draft = self._stashed_new_draft
+            self._stashed_new_draft = None
+            self.page_write.restore_draft_state(draft)
+        else:
+            self.page_write.prep_new_entry()
+
+    # ==========================================
     # NAVIGATION & VIEW COORDINATION
     # ==========================================
     def switch_page(self, index: int):
@@ -299,9 +422,11 @@ class RelaiquaryApp(QMainWindow):
             btn.style().unpolish(btn)
             btn.style().polish(btn)
 
-        if index == 0 and not self.current_file_path:
-            self.page_write.prep_new_entry()
-        elif index == 2:
+        if index == self.PAGE_WRITE:
+            # Preserve any in-progress draft or relic edit; only refresh date if untouched
+            self.page_write.refresh_date_if_pristine()
+            self.page_write.editor.setFocus()
+        elif index == self.PAGE_ARCHIVE:
             # Only recalculate the 2D UMAP projection if the vault has changed
             if self.map_needs_update:
                 self.page_archive.start_map_loading()
@@ -309,7 +434,7 @@ class RelaiquaryApp(QMainWindow):
                     self.map_thread.start()
             else:
                 self.page_archive.show_cached_map()
-        elif index == 3:
+        elif index == self.PAGE_SETTINGS:
             self.page_settings.sync_ui_from_config()
 
     def refresh_archive(self):
@@ -323,11 +448,33 @@ class RelaiquaryApp(QMainWindow):
 
     def edit_entry(self, entry_data: dict):
         filename = entry_data["filename"]
-        content = self.controller.read_entry(filename)
 
+        # If this exact relic is already open for editing, return to it without wiping changes
+        if self.current_file_path == filename:
+            self.switch_page(self.PAGE_WRITE)
+            return
+
+        content = self.controller.read_entry(filename)
         if content is None:
             QMessageBox.warning(self, "Missing File", "Could not find the markdown file.")
             return
+
+        if self.current_file_path is not None:
+            # Switching from one edited relic to another: guard unsaved modifications
+            if self.page_write.has_unsaved_edit_changes():
+                reply = QMessageBox.question(
+                    self,
+                    "Unsaved Relic Edits",
+                    f"You have unsaved changes to '{self.current_file_path}'.\n\n"
+                    f"Discard those edits and open '{filename}' instead?",
+                    QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                    QMessageBox.StandardButton.No,
+                )
+                if reply != QMessageBox.StandardButton.Yes:
+                    return
+        elif self.page_write.has_unsaved_new_draft():
+            # Preserve the user's unsaved new-entry draft while editing an older relic
+            self._stashed_new_draft = self.page_write.get_draft_state()
 
         self.current_file_path = filename
         self.page_write.load_entry_for_edit(
@@ -335,13 +482,25 @@ class RelaiquaryApp(QMainWindow):
             title=entry_data["title"],
             tags=entry_data["tags"],
             content=content,
+            has_stashed_draft=(self._stashed_new_draft is not None),
         )
-        self.switch_page(0)
+        self.switch_page(self.PAGE_WRITE)
 
     def cancel_edit(self):
-        """Exits edit mode and resets the Write page for a brand new entry."""
+        """Exits edit mode and restores any stashed new-entry draft (or prepares a clean form)."""
+        if self.page_write.has_unsaved_edit_changes():
+            reply = QMessageBox.question(
+                self,
+                "Discard Relic Edits",
+                "Discard your unsaved changes to this relic?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
         self.current_file_path = None
-        self.page_write.prep_new_entry()
+        self._restore_draft_or_prep_new()
 
     def delete_entry(self, filename: str):
         reply = QMessageBox.question(
@@ -358,7 +517,7 @@ class RelaiquaryApp(QMainWindow):
 
                 if self.current_file_path == filename:
                     self.current_file_path = None
-                    self.page_write.prep_new_entry()
+                    self._restore_draft_or_prep_new()
 
                 self.map_needs_update = True
                 self.refresh_archive()
@@ -399,13 +558,15 @@ class RelaiquaryApp(QMainWindow):
         self.current_file_path = None
         self.map_needs_update = True
         self.refresh_archive()
-        self.page_write.prep_new_entry()
 
         if is_update:
-            self.switch_page(2)
+            self._restore_draft_or_prep_new()
+            self.switch_page(self.PAGE_ARCHIVE)
             self.page_archive.select_entry_by_filename(filename)
         else:
-            self.switch_page(1)
+            self._stashed_new_draft = None
+            self.page_write.prep_new_entry()
+            self.switch_page(self.PAGE_INSIGHTS)
 
         # 4. Re-queue weekly and monthly syntheses with the updated vault
         self.trigger_periodic_analyses()
@@ -619,21 +780,50 @@ class RelaiquaryApp(QMainWindow):
     def apply_saved_settings(self, chosen_vault: str, new_config: dict):
         """
         Safely stops the running AI Engine BEFORE switching the active Vault or saving config,
-        preventing background tasks from writing to the wrong database.
+        preserving saved UI layout state and guarding unsaved inscriptions on vault switches.
         """
+        old_vault = os.path.abspath(config.get_vault_dir())
+        target_vault = os.path.abspath(os.path.expanduser(chosen_vault))
+        is_vault_switch = (target_vault != old_vault)
+
+        if is_vault_switch and self._has_any_unsaved_work():
+            reply = QMessageBox.question(
+                self,
+                "Unsaved Inscription",
+                "Switching to a different Vault will discard your unsaved inscription.\n\n"
+                "Continue switching Vaults?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+
         self._set_engine_status("Applying configuration...")
         if self.ai_thread and self.ai_thread.isRunning():
             self.ai_thread.stop()
         if self.map_thread and self.map_thread.isRunning():
             self.map_thread.wait()
 
+        # Preserve UI layout for the active Vault, or load target Vault's saved layout if present
+        if is_vault_switch and os.path.isfile(config.get_config_file(target_vault)):
+            target_cfg = config.load_config(target_vault)
+            merged_layout = target_cfg.get("UI_LAYOUT", self._collect_ui_layout())
+        else:
+            merged_layout = self._collect_ui_layout()
+
+        final_config = {**new_config, "UI_LAYOUT": merged_layout}
+
         print("UI: Applying settings, reloading Vault, and spinning up a new AI Engine...")
         config.set_vault_dir(chosen_vault)
-        config.save_config(new_config)
+        config.save_config(final_config)
         config.initialize_vault_directories()
 
-        self.current_file_path = None
-        self.page_write.prep_new_entry()
+        if is_vault_switch:
+            self.current_file_path = None
+            self._stashed_new_draft = None
+            self.page_write.prep_new_entry()
+            self._apply_ui_layout_from_config(apply_window_geometry=False)
+
         self.page_insights.set_chat_input_enabled(True)
 
         db.init_db()
@@ -642,9 +832,34 @@ class RelaiquaryApp(QMainWindow):
         self._start_new_ai_engine()
         self.load_or_generate_insights()
 
+        QMessageBox.information(
+            self,
+            "Settings Saved",
+            f"Settings saved to:\n{config.get_config_file()}\n\nThe Vault and AI Engine have been updated.",
+        )
+
     def closeEvent(self, event):
+        if self._has_any_unsaved_work():
+            reply = QMessageBox.question(
+                self,
+                "Unsaved Inscription",
+                "You have an unsaved inscription in progress.\n\n"
+                "Quit Relaiquary without saving?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
+        if self._layout_save_timer.isActive():
+            self._layout_save_timer.stop()
+            self._persist_ui_layout()
+
         if self.ai_thread and self.ai_thread.isRunning():
             self.ai_thread.stop()
         if self.map_thread and self.map_thread.isRunning():
             self.map_thread.wait()
+
+        self.page_console.detach()
         super().closeEvent(event)

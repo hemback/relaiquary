@@ -17,6 +17,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QMessageBox,
     QPushButton,
     QSplitter,
     QStackedWidget,
@@ -37,6 +38,19 @@ _FALLBACK_RGB = (
     QColor(theme.SILVER_PRIMARY).green(),
     QColor(theme.SILVER_PRIMARY).blue(),
 )
+
+
+def _sanitize_splitter_sizes(raw_sizes, expected_count: int) -> list[int] | None:
+    """Validates a persisted list of splitter sizes before applying via setSizes()."""
+    if not isinstance(raw_sizes, (list, tuple)) or len(raw_sizes) != expected_count:
+        return None
+    try:
+        sizes = [int(s) for s in raw_sizes]
+    except (TypeError, ValueError):
+        return None
+    if any(s < 0 for s in sizes) or sum(sizes) <= 0:
+        return None
+    return sizes
 
 
 class StreamingMarkdownBrowser(QTextBrowser):
@@ -427,8 +441,11 @@ def _create_relic_browser(placeholder: str) -> QTextBrowser:
     theme.style_markdown_editor(browser)
     return browser
 
+
 class RelicDateButton(QPushButton):
     """Read-only Copper-Bronze date button with a custom Reliquary calendar popup."""
+
+    date_changed = Signal(QDate)
 
     def __init__(self, initial_date: QDate = None, parent=None):
         super().__init__(parent)
@@ -523,9 +540,16 @@ class RelicDateButton(QPushButton):
         return self._date
 
     def setDate(self, new_date: QDate):
+        """Programmatically updates the date without emitting user date_changed."""
         if new_date and new_date.isValid():
             self._date = new_date
             self._sync_ui()
+
+    def _set_user_date(self, new_date: QDate):
+        if new_date and new_date.isValid() and new_date != self._date:
+            self._date = new_date
+            self._sync_ui()
+            self.date_changed.emit(self._date)
 
     def _sync_ui(self):
         self.setText(f"  {self._date.toString('yyyy-MM-dd')}")
@@ -535,18 +559,19 @@ class RelicDateButton(QPushButton):
         self._calendar.setCurrentPage(self._date.year(), self._date.month())
 
     def _shift_month(self, delta: int):
-        self.setDate(self._date.addMonths(delta))
+        self._set_user_date(self._date.addMonths(delta))
 
     def _shift_year(self, delta: int):
-        self.setDate(self._date.addYears(delta))
+        self._set_user_date(self._date.addYears(delta))
 
     def _open_calendar(self):
         self._sync_ui()
         self._menu.popup(self.mapToGlobal(QPoint(0, self.height() + 4)))
 
     def _on_date_picked(self, chosen_date: QDate):
-        self.setDate(chosen_date)
+        self._set_user_date(chosen_date)
         self._menu.close()
+
 
 class WritePage(QWidget):
     """Page for composing new journal entries or editing existing ones."""
@@ -556,6 +581,9 @@ class WritePage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._is_editing: bool = False
+        self._edit_baseline: dict | None = None
+        self._date_user_modified: bool = False
         self._build_ui()
 
     def _build_ui(self):
@@ -592,6 +620,7 @@ class WritePage(QWidget):
         date_lbl = QLabel("RELIC DATE")
         date_lbl.setObjectName("FieldLabel")
         self.date_picker = RelicDateButton(QDate.currentDate())
+        self.date_picker.date_changed.connect(self._on_date_user_changed)
         date_col.addWidget(date_lbl)
         date_col.addWidget(self.date_picker)
 
@@ -602,6 +631,7 @@ class WritePage(QWidget):
         title_lbl.setObjectName("FieldLabel")
         self.title_input = QLineEdit()
         self.title_input.setPlaceholderText("Untitled Relic (Optional)")
+        self.title_input.textChanged.connect(self._update_draft_controls)
         title_col.addWidget(title_lbl)
         title_col.addWidget(self.title_input)
 
@@ -612,6 +642,7 @@ class WritePage(QWidget):
         tags_lbl.setObjectName("FieldLabel")
         self.tags_input = QLineEdit()
         self.tags_input.setPlaceholderText("#journal #reflection (defaults to #journal)")
+        self.tags_input.textChanged.connect(self._update_draft_controls)
         tags_col.addWidget(tags_lbl)
         tags_col.addWidget(self.tags_input)
 
@@ -649,33 +680,56 @@ class WritePage(QWidget):
         button_layout = QHBoxLayout()
         button_layout.setSpacing(12)
 
-        self.cancel_edit_btn = QPushButton("  Cancel Edit")
-        self.cancel_edit_btn.setObjectName("RelicToolButton")
-        self.cancel_edit_btn.setIcon(icons.get_icon("close", theme.BRONZE_BRIGHT, 14))
-        self.cancel_edit_btn.setIconSize(QSize(14, 14))
+        self.clear_draft_btn = QPushButton("Clear Draft")
+        self.clear_draft_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.clear_draft_btn.setVisible(False)
+        self.clear_draft_btn.clicked.connect(self._on_clear_draft_clicked)
+
+        self.cancel_edit_btn = QPushButton("Cancel Edit")
         self.cancel_edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.cancel_edit_btn.setVisible(False)
         self.cancel_edit_btn.clicked.connect(self.cancel_edit_requested.emit)
 
-        self.save_btn = QPushButton("  Save Entry")
+        self.save_btn = QPushButton("Save Inscription")
         self.save_btn.setObjectName("GoldButton")
-        self.save_btn.setIcon(icons.get_icon("check", theme.GOLD_BRIGHT, 15))
-        self.save_btn.setIconSize(QSize(15, 15))
         self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_btn.clicked.connect(self._on_save_clicked)
 
         button_layout.addStretch()
+        button_layout.addWidget(self.clear_draft_btn)
         button_layout.addWidget(self.cancel_edit_btn)
         button_layout.addWidget(self.save_btn)
 
         layout.addLayout(button_layout)
         root_layout.addWidget(body_widget, stretch=1)
 
+    def _on_date_user_changed(self, _new_date: QDate):
+        if not self._is_editing:
+            self._date_user_modified = (self.date_picker.date() != QDate.currentDate())
+            self._update_draft_controls()
+
     def _update_word_count(self):
         text = self.editor.toPlainText().strip()
         chars = len(text)
         words = len(text.split()) if text else 0
         self.word_count_lbl.setText(f"{words} words  •  {chars} characters")
+        self._update_draft_controls()
+
+    def _update_draft_controls(self):
+        self.clear_draft_btn.setVisible(not self._is_editing and self.has_unsaved_new_draft())
+
+    def _on_clear_draft_clicked(self):
+        if self.editor.toPlainText().strip():
+            reply = QMessageBox.question(
+                self,
+                "Clear Draft",
+                "Discard your current unsaved inscription?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                return
+        self.prep_new_entry()
 
     def _on_save_clicked(self):
         content = self.editor.toPlainText().strip()
@@ -686,23 +740,96 @@ class WritePage(QWidget):
         described_date_str = self.date_picker.date().toString("yyyy-MM-dd")
         self.save_requested.emit(raw_title, tags, content, described_date_str)
 
+    def has_unsaved_new_draft(self) -> bool:
+        """Returns True if composing a new entry with any entered text or custom date."""
+        if self._is_editing:
+            return False
+        return bool(
+            self.editor.toPlainText().strip()
+            or self.title_input.text().strip()
+            or self.tags_input.text().strip()
+            or self._date_user_modified
+        )
+
+    def has_unsaved_edit_changes(self) -> bool:
+        """Returns True if editing an existing relic and fields differ from its loaded snapshot."""
+        if not self._is_editing or self._edit_baseline is None:
+            return False
+        return (
+            self.title_input.text() != self._edit_baseline["title"]
+            or self.tags_input.text() != self._edit_baseline["tags"]
+            or self.editor.toPlainText() != self._edit_baseline["content"]
+        )
+
+    def get_draft_state(self) -> dict:
+        """Captures the current new-entry form values so they can be restored after an edit."""
+        return {
+            "date": QDate(self.date_picker.date()),
+            "date_user_modified": self._date_user_modified,
+            "title": self.title_input.text(),
+            "tags": self.tags_input.text(),
+            "content": self.editor.toPlainText(),
+        }
+
+    def restore_draft_state(self, state: dict):
+        """Restores a previously stashed new-entry draft and unlocks the date picker."""
+        self._is_editing = False
+        self._edit_baseline = None
+
+        saved_date = state.get("date")
+        if isinstance(saved_date, QDate) and saved_date.isValid():
+            self.date_picker.setDate(saved_date)
+        else:
+            self.date_picker.setDate(QDate.currentDate())
+
+        self._date_user_modified = bool(state.get("date_user_modified", False))
+        self.date_picker.setEnabled(True)
+        self.title_input.setText(state.get("title", ""))
+        self.tags_input.setText(state.get("tags", ""))
+        self.editor.setPlainText(state.get("content", ""))
+
+        self.mode_status_label.setText("New Inscription")
+        self.save_btn.setText("Save Inscription")
+        self.cancel_edit_btn.setText("Cancel Edit")
+        self.cancel_edit_btn.setVisible(False)
+        self._update_draft_controls()
+
+    def refresh_date_if_pristine(self):
+        """Updates the date picker to today only if the new-entry form is completely untouched."""
+        if not self._is_editing and not self.has_unsaved_new_draft():
+            self.date_picker.setDate(QDate.currentDate())
+
     def prep_new_entry(self):
         """Resets inputs and unlocks the date picker for a brand new journal entry."""
+        self._is_editing = False
+        self._edit_baseline = None
+        self._date_user_modified = False
         self.date_picker.setDate(QDate.currentDate())
         self.date_picker.setEnabled(True)
         self.title_input.clear()
         self.tags_input.clear()
         self.editor.clear()
         self.mode_status_label.setText("New Inscription")
-        self.save_btn.setText("  Save Inscription")
+        self.save_btn.setText("Save Inscription")
+        self.cancel_edit_btn.setText("Cancel Edit")
         self.cancel_edit_btn.setVisible(False)
+        self._update_draft_controls()
         self.editor.setFocus()
 
-    def load_entry_for_edit(self, filename: str, title: str, tags: str, content: str):
+    def load_entry_for_edit(
+        self,
+        filename: str,
+        title: str,
+        tags: str,
+        content: str,
+        has_stashed_draft: bool = False,
+    ):
         """
         Populates the editor with an existing entry's data, displays the date
         from its filename, and locks the date picker so it cannot be changed.
         """
+        self._is_editing = True
+        self._date_user_modified = False
         self.editor.setPlainText(content)
         self.title_input.setText(title)
         self.tags_input.setText(tags)
@@ -716,18 +843,35 @@ class WritePage(QWidget):
 
         # Lock the date picker so the entry's date cannot be modified on edit
         self.date_picker.setEnabled(False)
-        self.mode_status_label.setText(f"Editing Relic  •  {date_part or filename}")
-        self.save_btn.setText("  Update Inscription")
+        self._edit_baseline = {
+            "title": self.title_input.text(),
+            "tags": self.tags_input.text(),
+            "content": self.editor.toPlainText(),
+        }
+
+        draft_note = "  (new draft preserved)" if has_stashed_draft else ""
+        self.mode_status_label.setText(f"Editing Relic  •  {date_part or filename}{draft_note}")
+        self.save_btn.setText("Update Inscription")
+        self.cancel_edit_btn.setText(
+            "Cancel && Return to Draft" if has_stashed_draft else "Cancel Edit"
+        )
         self.cancel_edit_btn.setVisible(True)
+        self._update_draft_controls()
 
 
 class InsightsPage(QWidget):
     """Page displaying Entry, Weekly, and Monthly AI syntheses alongside Vault Chat."""
     chat_submitted = Signal(str)
     regenerate_requested = Signal(str)
+    layout_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._horizon_mode: str = "all"
+        self._saved_main_sizes: list[int] = [380, 340]
+        self._saved_horizons_sizes: list[int] = [330, 330, 330]
+        self._applying_layout: bool = False
+        self._initial_layout_applied: bool = False
         self._build_ui()
 
     def _create_horizon_card(
@@ -809,8 +953,8 @@ class InsightsPage(QWidget):
         root_layout.addWidget(banner)
 
         # --- Vertical Splitter: Top (Horizons) / Bottom (Oracle Chat) ---
-        main_splitter = QSplitter(Qt.Orientation.Vertical)
-        main_splitter.setContentsMargins(20, 16, 20, 18)
+        self.main_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.main_splitter.setContentsMargins(20, 16, 20, 18)
 
         # 1. Top Section: Three Temporal Horizons in a Horizontal Splitter
         self.horizons_splitter = QSplitter(Qt.Orientation.Horizontal)
@@ -857,7 +1001,7 @@ class InsightsPage(QWidget):
         self.horizons_splitter.addWidget(self.card_entry)
         self.horizons_splitter.addWidget(self.card_weekly)
         self.horizons_splitter.addWidget(self.card_monthly)
-        self.horizons_splitter.setSizes([330, 330, 330])
+        self.horizons_splitter.setSizes(self._saved_horizons_sizes)
 
         # 2. Bottom Section: Oracle Chamber (Vault Chat)
         oracle_card = QFrame()
@@ -889,10 +1033,8 @@ class InsightsPage(QWidget):
         chat_input_layout.setSpacing(10)
         self.chat_input = QLineEdit()
         self.chat_input.setPlaceholderText("Ask the Reliquary a question about your past...")
-        self.chat_send_btn = QPushButton("  Inquire")
+        self.chat_send_btn = QPushButton("Inquire")
         self.chat_send_btn.setObjectName("GoldButton")
-        self.chat_send_btn.setIcon(icons.get_icon("send", theme.GOLD_BRIGHT, 14))
-        self.chat_send_btn.setIconSize(QSize(14, 14))
         self.chat_send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
 
         self.chat_send_btn.clicked.connect(self._on_chat_send)
@@ -905,11 +1047,14 @@ class InsightsPage(QWidget):
         oracle_layout.addWidget(self.chat_display, stretch=1)
         oracle_layout.addLayout(chat_input_layout)
 
-        main_splitter.addWidget(self.horizons_splitter)
-        main_splitter.addWidget(oracle_card)
-        main_splitter.setSizes([380, 340])
+        self.main_splitter.addWidget(self.horizons_splitter)
+        self.main_splitter.addWidget(oracle_card)
+        self.main_splitter.setSizes(self._saved_main_sizes)
 
-        root_layout.addWidget(main_splitter, stretch=1)
+        self.main_splitter.splitterMoved.connect(self._on_main_splitter_moved)
+        self.horizons_splitter.splitterMoved.connect(self._on_horizons_splitter_moved)
+
+        root_layout.addWidget(self.main_splitter, stretch=1)
 
         self.display_map: dict[str, StreamingMarkdownBrowser] = {
             "entry": self.entry_insight_display,
@@ -918,10 +1063,95 @@ class InsightsPage(QWidget):
         }
 
         # Default to showing all 3 horizons side-by-side
-        self._set_horizon_view_mode("all")
+        self._set_horizon_view_mode("all", emit_change=False)
 
-    def _set_horizon_view_mode(self, mode: str):
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._initial_layout_applied:
+            self._initial_layout_applied = True
+            QTimer.singleShot(0, self._reapply_saved_splitters)
+
+    def _reapply_saved_splitters(self):
+        self._applying_layout = True
+        try:
+            self.main_splitter.setSizes(self._saved_main_sizes)
+            if self._horizon_mode == "all":
+                self.horizons_splitter.setSizes(self._saved_horizons_sizes)
+        finally:
+            self._applying_layout = False
+
+    def _on_main_splitter_moved(self, _pos: int, _index: int):
+        if self._applying_layout:
+            return
+        sizes = self.main_splitter.sizes()
+        if len(sizes) == 2 and sum(sizes) > 0:
+            self._saved_main_sizes = sizes
+            self.layout_changed.emit()
+
+    def _on_horizons_splitter_moved(self, _pos: int, _index: int):
+        if self._applying_layout or self._horizon_mode != "all":
+            return
+        sizes = self.horizons_splitter.sizes()
+        if len(sizes) == 3 and sum(sizes) > 0:
+            self._saved_horizons_sizes = sizes
+            self.layout_changed.emit()
+
+    def get_layout_state(self) -> dict:
+        """Returns the last valid splitter proportions and active horizon view mode."""
+        return {
+            "insights_main_splitter": list(self._saved_main_sizes),
+            "insights_horizons_splitter": list(self._saved_horizons_sizes),
+            "insights_horizon_mode": self._horizon_mode,
+        }
+
+    def apply_layout_state(self, layout: dict):
+        """Restores saved splitter sizes and horizon view mode from configuration."""
+        if not isinstance(layout, dict):
+            return
+        self._applying_layout = True
+        try:
+            main_sizes = _sanitize_splitter_sizes(layout.get("insights_main_splitter"), 2)
+            if main_sizes is not None:
+                self._saved_main_sizes = main_sizes
+                self.main_splitter.setSizes(main_sizes)
+
+            horizons_sizes = _sanitize_splitter_sizes(
+                layout.get("insights_horizons_splitter"), 3
+            )
+            if horizons_sizes is not None:
+                self._saved_horizons_sizes = horizons_sizes
+
+            mode = layout.get("insights_horizon_mode", "all")
+            if mode not in self.horizon_button_specs:
+                mode = "all"
+            self._set_horizon_view_mode(mode, emit_change=False)
+
+            if mode == "all":
+                self.horizons_splitter.setSizes(self._saved_horizons_sizes)
+
+            if not self.isVisible():
+                self._initial_layout_applied = False
+        finally:
+            self._applying_layout = False
+
+    def _set_horizon_view_mode(self, mode: str, emit_change: bool = True):
         """Switches between viewing all 3 horizon cards side-by-side or focusing on one."""
+        if mode not in self.horizon_button_specs:
+            mode = "all"
+
+        # Preserve current 3-column split before collapsing hidden panes
+        if (
+            not self._applying_layout
+            and self._horizon_mode == "all"
+            and mode != "all"
+            and self.isVisible()
+        ):
+            cur_sizes = self.horizons_splitter.sizes()
+            if len(cur_sizes) == 3 and sum(cur_sizes) > 0:
+                self._saved_horizons_sizes = cur_sizes
+
+        self._horizon_mode = mode
+
         for key, (btn, icon_name) in self.horizon_button_specs.items():
             is_active = (key == mode)
             btn.setProperty("active", "true" if is_active else "false")
@@ -932,6 +1162,17 @@ class InsightsPage(QWidget):
 
         for scope, card in self.horizon_cards.items():
             card.setVisible(mode == "all" or mode == scope)
+
+        if mode == "all":
+            prev = self._applying_layout
+            self._applying_layout = True
+            try:
+                self.horizons_splitter.setSizes(self._saved_horizons_sizes)
+            finally:
+                self._applying_layout = prev
+
+        if emit_change and not self._applying_layout:
+            self.layout_changed.emit()
 
     def _on_chat_send(self):
         user_text = self.chat_input.text().strip()
@@ -997,6 +1238,7 @@ class ArchivePage(QWidget):
     entry_selected = Signal(dict)
     edit_requested = Signal(dict)
     delete_requested = Signal(str)
+    layout_changed = Signal()
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -1004,6 +1246,11 @@ class ArchivePage(QWidget):
         self.current_map_data = []
         self.last_selected_node_id = None
         self.loading_step = 0
+
+        self._saved_main_sizes: list[int] = [270, 450]
+        self._saved_vault_sizes: list[int] = [340, 620]
+        self._applying_layout: bool = False
+        self._initial_layout_applied: bool = False
 
         self.loading_timer = QTimer(self)
         self.loading_timer.timeout.connect(self._update_loading_animation)
@@ -1044,8 +1291,8 @@ class ArchivePage(QWidget):
         )
         root_layout.addWidget(banner)
 
-        main_splitter = QSplitter(Qt.Orientation.Vertical)
-        main_splitter.setContentsMargins(20, 16, 20, 18)
+        self.main_splitter = QSplitter(Qt.Orientation.Vertical)
+        self.main_splitter.setContentsMargins(20, 16, 20, 18)
 
         # --- TOP HALF: PSYCHIC MAP CARD ---
         map_card = QFrame()
@@ -1060,8 +1307,8 @@ class ArchivePage(QWidget):
         )
 
         legend_lbl = QLabel(
-            f"<span style='color:{theme.BRONZE_PRIMARY};'>●</span> Vault Thoughts &nbsp;&nbsp;"
-            f"<span style='color:{theme.SILVER_PEWTER};'>●</span> Selected Relic &nbsp;&nbsp;"
+            f"<span style='color:{theme.SILVER_PEWTER};'>●</span> All Relics &nbsp;&nbsp;"
+            f"<span style='color:{theme.BRONZE_BRIGHT};'>●</span> Adjacent Fragment &nbsp;&nbsp;"
             f"<span style='color:{theme.GOLD_PRIMARY};'>●</span> Focused Fragment"
         )
         legend_lbl.setStyleSheet("font-size: 12px;")
@@ -1111,7 +1358,7 @@ class ArchivePage(QWidget):
         map_layout.addWidget(self.map_stack, stretch=1)
 
         # --- BOTTOM HALF: THE VAULT SPLITTER (LIST + PREVIEW) ---
-        vault_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.vault_splitter = QSplitter(Qt.Orientation.Horizontal)
 
         # Left Card: Archive List + Search Bar
         list_card = QFrame()
@@ -1184,15 +1431,76 @@ class ArchivePage(QWidget):
         preview_layout.addLayout(preview_header)
         preview_layout.addWidget(self.preview_text, stretch=1)
 
-        vault_splitter.addWidget(list_card)
-        vault_splitter.addWidget(preview_card)
-        vault_splitter.setSizes([340, 620])
+        self.vault_splitter.addWidget(list_card)
+        self.vault_splitter.addWidget(preview_card)
+        self.vault_splitter.setSizes(self._saved_vault_sizes)
 
-        main_splitter.addWidget(map_card)
-        main_splitter.addWidget(vault_splitter)
-        main_splitter.setSizes([270, 450])
+        self.main_splitter.addWidget(map_card)
+        self.main_splitter.addWidget(self.vault_splitter)
+        self.main_splitter.setSizes(self._saved_main_sizes)
 
-        root_layout.addWidget(main_splitter, stretch=1)
+        self.main_splitter.splitterMoved.connect(self._on_main_splitter_moved)
+        self.vault_splitter.splitterMoved.connect(self._on_vault_splitter_moved)
+
+        root_layout.addWidget(self.main_splitter, stretch=1)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if not self._initial_layout_applied:
+            self._initial_layout_applied = True
+            QTimer.singleShot(0, self._reapply_saved_splitters)
+
+    def _reapply_saved_splitters(self):
+        self._applying_layout = True
+        try:
+            self.main_splitter.setSizes(self._saved_main_sizes)
+            self.vault_splitter.setSizes(self._saved_vault_sizes)
+        finally:
+            self._applying_layout = False
+
+    def _on_main_splitter_moved(self, _pos: int, _index: int):
+        if self._applying_layout:
+            return
+        sizes = self.main_splitter.sizes()
+        if len(sizes) == 2 and sum(sizes) > 0:
+            self._saved_main_sizes = sizes
+            self.layout_changed.emit()
+
+    def _on_vault_splitter_moved(self, _pos: int, _index: int):
+        if self._applying_layout:
+            return
+        sizes = self.vault_splitter.sizes()
+        if len(sizes) == 2 and sum(sizes) > 0:
+            self._saved_vault_sizes = sizes
+            self.layout_changed.emit()
+
+    def get_layout_state(self) -> dict:
+        """Returns the last valid splitter proportions for the Sanctum page."""
+        return {
+            "archive_main_splitter": list(self._saved_main_sizes),
+            "archive_vault_splitter": list(self._saved_vault_sizes),
+        }
+
+    def apply_layout_state(self, layout: dict):
+        """Restores saved splitter sizes from configuration."""
+        if not isinstance(layout, dict):
+            return
+        self._applying_layout = True
+        try:
+            main_sizes = _sanitize_splitter_sizes(layout.get("archive_main_splitter"), 2)
+            if main_sizes is not None:
+                self._saved_main_sizes = main_sizes
+                self.main_splitter.setSizes(main_sizes)
+
+            vault_sizes = _sanitize_splitter_sizes(layout.get("archive_vault_splitter"), 2)
+            if vault_sizes is not None:
+                self._saved_vault_sizes = vault_sizes
+                self.vault_splitter.setSizes(vault_sizes)
+
+            if not self.isVisible():
+                self._initial_layout_applied = False
+        finally:
+            self._applying_layout = False
 
     # --- LOADING ANIMATION & MAP RENDERING ---
     def start_map_loading(self):
@@ -1261,32 +1569,32 @@ class ArchivePage(QWidget):
             )
 
             if is_active_node:
-                # Saturated Gold (Focused Fragment)
+                # Radiant Gold with a soft outer star halo (Focused Fragment)
                 spot = {
                     "pos": (item["x"], item["y"]),
                     "data": item,
                     "size": 15,
-                    "brush": pg.mkBrush(245, 195, 35, 240),
-                    "pen": pg.mkPen(None),
+                    "brush": pg.mkBrush(245, 202, 56, 245),
+                    "pen": pg.mkPen(245, 226, 156, 115, width=3.0),
                 }
                 active_spots.append(spot)
             elif is_same_file:
-                # Mid-Tone Pewter/Steel Silver (Selected Relic, slightly translucent)
+                # Warm Burnished Copper-Bronze (Adjacent Fragment)
                 spot = {
                     "pos": (item["x"], item["y"]),
                     "data": item,
                     "size": 13,
-                    "brush": pg.mkBrush(160, 172, 190, 215),
-                    "pen": pg.mkPen(None),
+                    "brush": pg.mkBrush(224, 96, 56, 225),
+                    "pen": pg.mkPen(245, 166, 136, 145, width=1.2),
                 }
                 file_spots.append(spot)
             else:
-                # Saturated Reddish Copper-Bronze with ~50% translucency so circles stack visibly
+                # Translucent Moonlit Silver starfield (All Relics)
                 spot = {
                     "pos": (item["x"], item["y"]),
                     "data": item,
-                    "size": 11,
-                    "brush": pg.mkBrush(210, 68, 36, 125),
+                    "size": 10,
+                    "brush": pg.mkBrush(172, 186, 210, 95),
                     "pen": pg.mkPen(None),
                 }
                 base_spots.append(spot)

@@ -98,6 +98,17 @@ DEFAULT_CLEANING_REGEXES = [
     r"(?i)^\s*thought\s*\n+",
 ]
 
+# Default UI window and splitter layout proportions
+DEFAULT_UI_LAYOUT = {
+    "window_size": [1220, 840],
+    "window_maximized": False,
+    "insights_main_splitter": [380, 340],
+    "insights_horizons_splitter": [330, 330, 330],
+    "insights_horizon_mode": "all",
+    "archive_main_splitter": [270, 450],
+    "archive_vault_splitter": [340, 620],
+}
+
 # Default configuration settings (stored in <VAULT_DIR>/config.json)
 DEFAULT_CONFIG = {
     "MODELS_DIR": "",  # Empty string means default to <VAULT_DIR>/models
@@ -124,20 +135,40 @@ DEFAULT_CONFIG = {
 
     "CHAT_BACKEND": "local",  # "local" or "server"
     "SERVER_URL": "",
-    "SERVER_LAUNCH_CMD": ""
+    "SERVER_LAUNCH_CMD": "",
+
+    # Saved window & splitter geometry
+    "UI_LAYOUT": DEFAULT_UI_LAYOUT,
 }
+
+
+def _build_default_config() -> dict:
+    """Returns a fresh copy of DEFAULT_CONFIG with cloned mutable fields."""
+    cfg = DEFAULT_CONFIG.copy()
+    cfg["STOP_TOKENS"] = list(DEFAULT_CONFIG["STOP_TOKENS"])
+    cfg["CLEANING_REGEXES"] = list(DEFAULT_CONFIG["CLEANING_REGEXES"])
+    cfg["UI_LAYOUT"] = DEFAULT_UI_LAYOUT.copy()
+    return cfg
 
 
 def load_config(vault_dir: str = None) -> dict:
     """Loads settings from <vault_dir>/config.json, falling back to DEFAULT_CONFIG."""
+    cfg = _build_default_config()
     cfg_file = get_config_file(vault_dir)
     if os.path.exists(cfg_file):
         try:
             with open(cfg_file, "r", encoding="utf-8") as f:
-                return {**DEFAULT_CONFIG, **json.load(f)}
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                loaded_layout = loaded.get("UI_LAYOUT")
+                cfg.update(loaded)
+                merged_layout = DEFAULT_UI_LAYOUT.copy()
+                if isinstance(loaded_layout, dict):
+                    merged_layout.update(loaded_layout)
+                cfg["UI_LAYOUT"] = merged_layout
         except Exception as e:
             print(f"⚠️ Warning: Could not read {cfg_file}: {e}")
-    return DEFAULT_CONFIG.copy()
+    return cfg
 
 
 def reload_from_vault():
@@ -174,12 +205,43 @@ def initialize_vault_directories():
 
 
 def save_config(new_settings: dict):
-    """Persists settings to <VAULT_DIR>/config.json and updates the live in-memory dictionary."""
+    """Atomically persists settings to <VAULT_DIR>/config.json and updates live in-memory settings."""
     os.makedirs(get_vault_dir(), exist_ok=True)
     cfg_file = get_config_file()
-    with open(cfg_file, "w", encoding="utf-8") as f:
+    temp_file = cfg_file + ".tmp"
+    with open(temp_file, "w", encoding="utf-8") as f:
         json.dump(new_settings, f, indent=4)
+    os.replace(temp_file, cfg_file)
+    settings.clear()
     settings.update(new_settings)
+
+
+def update_config(updates: dict):
+    """Merges partial updates into the active Vault's config.json without clobbering other keys."""
+    merged = load_config()
+    if "UI_LAYOUT" in updates and isinstance(updates["UI_LAYOUT"], dict):
+        merged_layout = {
+            **merged.get("UI_LAYOUT", DEFAULT_UI_LAYOUT.copy()),
+            **updates["UI_LAYOUT"],
+        }
+        merged.update(updates)
+        merged["UI_LAYOUT"] = merged_layout
+    else:
+        merged.update(updates)
+    save_config(merged)
+
+
+def save_ui_layout(layout: dict):
+    """
+    Persists window and splitter layout state to the active Vault's config.json.
+    Safely no-ops if the Vault is unmounted or not yet initialized.
+    """
+    if not is_vault_ready() or not isinstance(layout, dict):
+        return
+    try:
+        update_config({"UI_LAYOUT": layout})
+    except Exception as e:
+        print(f"⚠️ Warning: Could not save UI layout: {e}")
 
 
 def get_embed_model_path() -> str:

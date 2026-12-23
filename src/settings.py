@@ -13,7 +13,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QMessageBox,
     QPlainTextEdit,
     QPushButton,
     QScrollArea,
@@ -53,8 +52,8 @@ class SettingsPage(QWidget):
     """
     Application Settings page widget.
     Emits `settings_saved(chosen_vault_dir, new_config_dict)` when configuration changes
-    are saved so the main window can safely stop the AI Engine first, switch vaults,
-    persist settings, and spin up the updated engine.
+    are saved so the main window can safely confirm vault switches, stop the AI Engine,
+    preserve UI layout settings, persist config, and spin up the updated engine.
     """
     settings_saved = Signal(str, dict)
 
@@ -361,10 +360,8 @@ class SettingsPage(QWidget):
         footer_hint.setObjectName("PageSubtitle")
 
         # Double '&&' escapes Qt's mnemonic shortcut parser so '&' displays literally
-        self.save_settings_btn = QPushButton("  Save && Apply")
+        self.save_settings_btn = QPushButton("Save && Apply")
         self.save_settings_btn.setObjectName("GoldButton")
-        self.save_settings_btn.setIcon(icons.get_icon("check", theme.GOLD_BRIGHT, 15))
-        self.save_settings_btn.setIconSize(QSize(15, 15))
         self.save_settings_btn.setCursor(Qt.CursorShape.PointingHandCursor)
         self.save_settings_btn.clicked.connect(self.save_settings)
 
@@ -551,9 +548,3 @@ class SettingsPage(QWidget):
         }
 
         self.settings_saved.emit(chosen_vault, new_config)
-
-        QMessageBox.information(
-            self,
-            "Settings Saved",
-            f"Settings saved to:\n{config.get_config_file()}\n\nThe Vault and AI Engine have been updated.",
-        )

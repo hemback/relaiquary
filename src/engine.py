@@ -428,6 +428,7 @@ class MapEngine(QThread):
                 metric="cosine",
                 init=init_mode,
                 random_state=42,
+                n_jobs=1,
             )
             projection = reducer.fit_transform(X)
 

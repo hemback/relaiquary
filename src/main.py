@@ -10,12 +10,12 @@ from pathlib import Path
 os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 
 from PySide6.QtCore import QTimer
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication
 
 import config
 import icons
 import theme
+from console import ConsoleManager
 from ui import RelaiquaryApp
 
 
@@ -42,24 +42,35 @@ Terminal=false
 
 
 if __name__ == "__main__":
-    # Auto-configure Linux desktop integration before GUI initialization
-    ensure_desktop_integration()
-
     app = QApplication(sys.argv)
-    theme.apply_theme(app)
-    app.setWindowIcon(icons.load_svg_app_icon(config.LOGO_PATH))
-    app.setDesktopFileName("relaiquary.desktop")
 
-    window = RelaiquaryApp()
+    console_manager = ConsoleManager()
+    console_manager.install()
 
-    # Allow Ctrl+C in terminal to close the window cleanly (triggering VRAM cleanup)
-    def _handle_sigint(_sig, _frame):
-        window.close()
+    exit_code = 0
+    try:
+        # Auto-configure Linux desktop integration before GUI initialization
+        ensure_desktop_integration()
 
-    signal.signal(signal.SIGINT, _handle_sigint)
-    sigint_timer = QTimer()
-    sigint_timer.start(250)
-    sigint_timer.timeout.connect(lambda: None)
+        theme.apply_theme(app)
+        app.setWindowIcon(icons.load_svg_app_icon(config.LOGO_PATH))
+        app.setDesktopFileName("relaiquary")
 
-    window.show()
-    sys.exit(app.exec())
+        print("Relaiquary: Initializing Memory Sanctum...")
+        window = RelaiquaryApp(console_manager=console_manager)
+
+        # Allow Ctrl+C in terminal to close the window cleanly (triggering VRAM cleanup)
+        def _handle_sigint(_sig, _frame):
+            window.close()
+
+        signal.signal(signal.SIGINT, _handle_sigint)
+        sigint_timer = QTimer()
+        sigint_timer.start(250)
+        sigint_timer.timeout.connect(lambda: None)
+
+        window.show()
+        exit_code = app.exec()
+    finally:
+        console_manager.uninstall()
+
+    sys.exit(exit_code)
