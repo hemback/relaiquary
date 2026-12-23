@@ -184,6 +184,7 @@ def get_all_vectors_and_metadata() -> list[dict]:
             FROM vec_entries
             JOIN chunks ON chunks.id = vec_entries.chunk_id
             JOIN entries ON entries.id = chunks.entry_id
+            ORDER BY chunks.id ASC
         ''')
 
         results = []

@@ -3,6 +3,7 @@
 
 import math
 import time
+from datetime import datetime
 
 import pyqtgraph as pg
 from PySide6.QtCore import QDate, QPoint, QSize, Qt, QTimer, Signal
@@ -1340,16 +1341,47 @@ class ArchivePage(QWidget):
             f"border: 1px solid {theme.SILVER_SUBTLE}; border-radius: 6px;"
         )
 
-        # Translucent, borderless scatter nodes so overlapping points stack cleanly
+        # Layer 0: Subtle celestial astrolabe rings & crosshairs (non-interactive)
+        self._astrolabe_items: list[pg.PlotDataItem] = []
+
+        # Layer 1: Soft translucent nebula haze showing cluster density (non-interactive)
+        self.map_nebula = pg.ScatterPlotItem(
+            pen=pg.mkPen(None),
+            hoverable=False,
+            pxMode=True,
+        )
+        self.map_nebula.setZValue(1)
+        self.vector_map.addItem(self.map_nebula)
+
+        # Layer 2: Copper-Bronze constellation line linking paragraphs of the selected relic
+        self.constellation_lines = pg.PlotDataItem(
+            pen=pg.mkPen(224, 102, 62, 125, width=1.3, cosmetic=True),
+            antialias=True,
+        )
+        self.constellation_lines.setZValue(2)
+        self.vector_map.addItem(self.constellation_lines)
+
+        # Layer 3: Soft outer star blooms for selected/focused stars (non-interactive)
+        self.map_glow = pg.ScatterPlotItem(
+            pen=pg.mkPen(None),
+            hoverable=False,
+            pxMode=True,
+        )
+        self.map_glow.setZValue(3)
+        self.vector_map.addItem(self.map_glow)
+
+        # Layer 4: Crisp clickable star cores
         self.map_scatter = pg.ScatterPlotItem(
-            size=12,
+            size=6,
             pen=pg.mkPen(None),
             hoverable=True,
-            hoverPen=pg.mkPen(None),
-            hoverBrush=pg.mkBrush(245, 215, 110, 230),
-            hoverSize=15,
+            hoverPen=pg.mkPen(245, 226, 156, 140, width=2.0),
+            hoverBrush=pg.mkBrush(255, 236, 165, 245),
+            hoverSize=10,
+            pxMode=True,
             tip=lambda x, y, data: self._format_node_label(data),
         )
+        self.map_scatter.setZValue(4)
         self.map_scatter.sigClicked.connect(self._on_map_node_clicked)
         self.vector_map.addItem(self.map_scatter)
 
@@ -1521,6 +1553,67 @@ class ArchivePage(QWidget):
         )
         self.loading_step = (self.loading_step + 1) % 3
 
+    def _clear_astrolabe(self):
+        for item in self._astrolabe_items:
+            self.vector_map.removeItem(item)
+        self._astrolabe_items.clear()
+
+    def _build_astrolabe(self, cx: float, cy: float, radius: float):
+        """Draws faint metallic astrolabe rings and crosshairs behind the starfield."""
+        self._clear_astrolabe()
+        ring_pen = pg.mkPen(120, 134, 156, 26, width=1.0, cosmetic=True)
+        axis_pen = pg.mkPen(
+            120, 134, 156, 20, width=1.0, style=Qt.PenStyle.DashLine, cosmetic=True
+        )
+
+        # Three concentric celestial rings
+        steps = 128
+        for scale in (0.45, 0.85, 1.25):
+            r = radius * scale
+            xs = [cx + r * math.cos(2.0 * math.pi * i / steps) for i in range(steps + 1)]
+            ys = [cy + r * math.sin(2.0 * math.pi * i / steps) for i in range(steps + 1)]
+            ring = pg.PlotDataItem(xs, ys, pen=ring_pen, antialias=True)
+            ring.setZValue(0)
+            self.vector_map.addItem(ring)
+            self._astrolabe_items.append(ring)
+
+        # Subtle horizontal & vertical celestial crosshairs
+        span = radius * 1.45
+        h_axis = pg.PlotDataItem([cx - span, cx + span], [cy, cy], pen=axis_pen)
+        v_axis = pg.PlotDataItem([cx, cx], [cy - span, cy + span], pen=axis_pen)
+        h_axis.setZValue(0)
+        v_axis.setZValue(0)
+        self.vector_map.addItem(h_axis)
+        self.vector_map.addItem(v_axis)
+        self._astrolabe_items.extend([h_axis, v_axis])
+
+    @staticmethod
+    def _assign_recency_scores(map_data: list[dict]):
+        """Normalizes entry dates to [0.0, 1.0] so newer memories shine slightly brighter."""
+        ordinals = []
+        for item in map_data:
+            date_str = item.get("date_created", "")
+            if not date_str and item.get("filename"):
+                date_str, _, _, _ = storage.parse_filename(item["filename"])
+            ordinal = None
+            if date_str:
+                try:
+                    ordinal = datetime.strptime(date_str[:10], "%Y-%m-%d").toordinal()
+                except ValueError:
+                    ordinal = None
+            ordinals.append(ordinal)
+
+        valid = [o for o in ordinals if o is not None]
+        if not valid or min(valid) == max(valid):
+            for item in map_data:
+                item["recency"] = 0.75
+            return
+
+        lo, hi = min(valid), max(valid)
+        span = float(hi - lo)
+        for item, ordinal in zip(map_data, ordinals):
+            item["recency"] = 0.5 if ordinal is None else (ordinal - lo) / span
+
     def render_map(self, map_data: list[dict]):
         self.loading_timer.stop()
         self.last_selected_node_id = None
@@ -1531,6 +1624,11 @@ class ArchivePage(QWidget):
 
         self.current_map_data = map_data
         if not map_data:
+            self._clear_astrolabe()
+            self.map_nebula.setData([])
+            self.constellation_lines.setData([], [])
+            self.map_glow.setData([])
+            self.map_scatter.setData([])
             self.loading_label.setText(
                 f"<span style='color:{theme.SILVER_MUTED};'>"
                 "Inscribe at least three relics or paragraphs to project the Psychic Constellation."
@@ -1539,8 +1637,30 @@ class ArchivePage(QWidget):
             self.map_stack.setCurrentIndex(0)
             return
 
+        self._assign_recency_scores(map_data)
+
+        xs = [item["x"] for item in map_data]
+        ys = [item["y"] for item in map_data]
+        min_x, max_x = min(xs), max(xs)
+        min_y, max_y = min(ys), max(ys)
+        cx = (min_x + max_x) / 2.0
+        cy = (min_y + max_y) / 2.0
+        max_r = max(
+            (math.hypot(item["x"] - cx, item["y"] - cy) for item in map_data),
+            default=1.0,
+        ) or 1.0
+
+        self._build_astrolabe(cx, cy, max_r)
         self.refresh_map_colors()
-        self.vector_map.autoRange()
+
+        # Frame the actual starfield comfortably without zooming out to the outer rings
+        pad_x = max((max_x - min_x) * 0.12, 0.35)
+        pad_y = max((max_y - min_y) * 0.12, 0.35)
+        self.vector_map.setRange(
+            xRange=(min_x - pad_x, max_x + pad_x),
+            yRange=(min_y - pad_y, max_y + pad_y),
+            padding=0,
+        )
         self.map_stack.setCurrentIndex(1)
 
     def refresh_map_colors(
@@ -1552,12 +1672,34 @@ class ArchivePage(QWidget):
         if not self.current_map_data:
             return
 
+        has_selection = bool(selected_filename)
+        nebula_alpha = 7 if has_selection else 11
+        nebula_brush = pg.mkBrush(155, 174, 206, nebula_alpha)
+        dim_factor = 0.52 if has_selection else 1.0
+
+        nebula_spots = []
+        glow_spots = []
         base_spots = []
         file_spots = []
         active_spots = []
+        constellation_pts = []
 
         for item in self.current_map_data:
+            pos = (item["x"], item["y"])
+            recency = item.get("recency", 0.75)
+
+            # Soft background nebula mist (accumulates cleanly in dense clusters)
+            nebula_spots.append({
+                "pos": pos,
+                "size": 24,
+                "brush": nebula_brush,
+                "pen": pg.mkPen(None),
+            })
+
             is_same_file = bool(selected_filename and item["filename"] == selected_filename)
+            if is_same_file:
+                constellation_pts.append(pos)
+
             is_active_node = (
                 (selected_node_id is not None and item.get("node_id") == selected_node_id)
                 or (
@@ -1569,37 +1711,68 @@ class ArchivePage(QWidget):
             )
 
             if is_active_node:
-                # Radiant Gold with a soft outer star halo (Focused Fragment)
-                spot = {
-                    "pos": (item["x"], item["y"]),
-                    "data": item,
-                    "size": 15,
-                    "brush": pg.mkBrush(245, 202, 56, 245),
-                    "pen": pg.mkPen(245, 226, 156, 115, width=3.0),
-                }
-                active_spots.append(spot)
-            elif is_same_file:
-                # Warm Burnished Copper-Bronze (Adjacent Fragment)
-                spot = {
-                    "pos": (item["x"], item["y"]),
-                    "data": item,
-                    "size": 13,
-                    "brush": pg.mkBrush(224, 96, 56, 225),
-                    "pen": pg.mkPen(245, 166, 136, 145, width=1.2),
-                }
-                file_spots.append(spot)
-            else:
-                # Translucent Moonlit Silver starfield (All Relics)
-                spot = {
-                    "pos": (item["x"], item["y"]),
-                    "data": item,
-                    "size": 10,
-                    "brush": pg.mkBrush(172, 186, 210, 95),
+                # Layered Radiant Gold star bloom + crisp champagne-gold core
+                glow_spots.append({
+                    "pos": pos,
+                    "size": 26,
+                    "brush": pg.mkBrush(245, 198, 48, 42),
                     "pen": pg.mkPen(None),
-                }
-                base_spots.append(spot)
+                })
+                glow_spots.append({
+                    "pos": pos,
+                    "size": 15,
+                    "brush": pg.mkBrush(245, 212, 88, 105),
+                    "pen": pg.mkPen(None),
+                })
+                active_spots.append({
+                    "pos": pos,
+                    "data": item,
+                    "size": 8.5,
+                    "brush": pg.mkBrush(255, 240, 178, 255),
+                    "pen": pg.mkPen(245, 198, 48, 220, width=1.2),
+                })
+            elif is_same_file:
+                # Layered Copper-Bronze ember bloom + crisp burnished copper core
+                glow_spots.append({
+                    "pos": pos,
+                    "size": 18,
+                    "brush": pg.mkBrush(218, 86, 46, 52),
+                    "pen": pg.mkPen(None),
+                })
+                file_spots.append({
+                    "pos": pos,
+                    "data": item,
+                    "size": 7.5,
+                    "brush": pg.mkBrush(240, 126, 86, 245),
+                    "pen": pg.mkPen(250, 182, 152, 170, width=1.0),
+                })
+            else:
+                # Crisp recency-shaded Silver starlight (pewter -> sterling)
+                r = int(136 + 74 * recency)
+                g = int(148 + 74 * recency)
+                b = int(170 + 70 * recency)
+                alpha = int((85 + 105 * recency) * dim_factor)
+                star_size = 4.6 + 1.8 * recency
+                base_spots.append({
+                    "pos": pos,
+                    "data": item,
+                    "size": star_size,
+                    "brush": pg.mkBrush(r, g, b, alpha),
+                    "pen": pg.mkPen(None),
+                })
 
-        # Render active gold dot last so it always sits on top of overlapping points
+        # Draw delicate constellation trace connecting the selected relic's fragments
+        if len(constellation_pts) >= 2:
+            self.constellation_lines.setData(
+                [p[0] for p in constellation_pts],
+                [p[1] for p in constellation_pts],
+            )
+        else:
+            self.constellation_lines.setData([], [])
+
+        self.map_nebula.setData(nebula_spots)
+        self.map_glow.setData(glow_spots)
+        # Render active gold star last so it always sits on top of overlapping points
         self.map_scatter.setData(base_spots + file_spots + active_spots)
 
     def _on_map_node_clicked(self, _plot, points, *_args):

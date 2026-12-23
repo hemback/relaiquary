@@ -426,6 +426,7 @@ class MapEngine(QThread):
                 n_neighbors=n_neighbors,
                 n_components=2,
                 metric="cosine",
+                min_dist=0.25,
                 init=init_mode,
                 random_state=42,
                 n_jobs=1,
