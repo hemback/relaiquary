@@ -1,0 +1,17 @@
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+pixi.lock
+
+__pycache__/
+.repomixignore
+repomix-output.xml
+
+*.pyc
+*.db
+*.db-wal
+*.db-shm
+*.gguf
+config.json
+.env
+.DS_Store

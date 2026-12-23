@@ -1,0 +1,1398 @@
+# Copyright (c) 2026 Hemback (hemback.com)
+# SPDX-License-Identifier: Apache-2.0
+
+import math
+import time
+
+import pyqtgraph as pg
+from PySide6.QtCore import QDate, QPoint, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QTextCharFormat, QTextCursor, QTextFormat
+from PySide6.QtWidgets import (
+    QApplication,
+    QCalendarWidget,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QListWidget,
+    QListWidgetItem,
+    QMenu,
+    QPushButton,
+    QSplitter,
+    QStackedWidget,
+    QTextBrowser,
+    QTextEdit,
+    QVBoxLayout,
+    QWidget,
+    QWidgetAction,
+)
+
+import icons
+import storage
+import theme
+
+_SYNTAX_SKIP_CHARS = frozenset("*_`#")
+_FALLBACK_RGB = (
+    QColor(theme.SILVER_PRIMARY).red(),
+    QColor(theme.SILVER_PRIMARY).green(),
+    QColor(theme.SILVER_PRIMARY).blue(),
+)
+
+
+class StreamingMarkdownBrowser(QTextBrowser):
+    """
+    High-FPS read-only Markdown browser for live AI streaming:
+    - Syncs animation cadence to the active monitor's refresh rate (60-144+ Hz)
+    - Smoothly paces bursty token arrivals with adaptive catch-up
+    - Fades newly revealed text in via per-character alpha interpolation (preserving
+      Silver / Gold / Copper-Bronze syntax colors)
+    - Smoothly glides the vertical scrollbar while respecting manual scroll-up
+    """
+
+    FADE_DURATION_SEC = 0.24
+
+    def __init__(self, placeholder: str = "", parent=None):
+        super().__init__(parent)
+        self.setObjectName("RelicDisplay")
+        self.setReadOnly(True)
+        self.setOpenExternalLinks(True)
+        self.setUndoRedoEnabled(False)
+        self.setPlaceholderText(placeholder)
+        theme.style_markdown_editor(self)
+
+        self._target_md: str = ""
+        self._visible_len: int = 0
+        self._char_budget: float = 0.0
+        self._prev_doc_len: int = 0
+        self._fade_spans: list[tuple[int, int, float]] = []
+
+        self._last_tick_time: float = 0.0
+        self._last_html_render_time: float = 0.0
+        self._min_html_interval: float = 0.0
+
+        self._stick_to_bottom: bool = True
+        self._programmatic_scroll: bool = False
+
+        self.verticalScrollBar().valueChanged.connect(self._on_scrollbar_value_changed)
+
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setTimerType(Qt.TimerType.PreciseTimer)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
+
+    def _get_frame_interval_ms(self) -> int:
+        """Matches the current display's refresh rate (clamped between 60Hz and 144Hz)."""
+        screen = self.screen() or QApplication.primaryScreen()
+        hz = screen.refreshRate() if screen and screen.refreshRate() > 0 else 60.0
+        hz = max(60.0, min(144.0, hz))
+        return max(7, int(round(1000.0 / hz)))
+
+    def _on_scrollbar_value_changed(self, value: int):
+        if self._programmatic_scroll:
+            return
+        bar = self.verticalScrollBar()
+        self._stick_to_bottom = (bar.maximum() == 0) or (value >= bar.maximum() - 16)
+
+    def _set_scroll_value(self, value: int):
+        bar = self.verticalScrollBar()
+        clamped = max(bar.minimum(), min(value, bar.maximum()))
+        self._programmatic_scroll = True
+        try:
+            bar.setValue(clamped)
+        finally:
+            self._programmatic_scroll = False
+
+    def _doc_char_len(self) -> int:
+        return max(0, self.document().characterCount() - 1)
+
+    def _ensure_anim_running(self):
+        interval_ms = self._get_frame_interval_ms()
+        if self._anim_timer.interval() != interval_ms:
+            self._anim_timer.setInterval(interval_ms)
+        if not self._anim_timer.isActive():
+            self._last_tick_time = time.perf_counter()
+            self._anim_timer.start()
+
+    def set_plain_status(self, text: str):
+        """Immediately clears streaming state and displays plain placeholder/status text."""
+        self._anim_timer.stop()
+        self._target_md = ""
+        self._visible_len = 0
+        self._char_budget = 0.0
+        self._fade_spans.clear()
+        self._prev_doc_len = 0
+        self._stick_to_bottom = True
+
+        self._programmatic_scroll = True
+        try:
+            self.setPlainText(text)
+        finally:
+            self._programmatic_scroll = False
+
+    def set_markdown_immediate(
+        self,
+        markdown_text: str,
+        preserve_scroll: bool = True,
+        force_scroll_bottom: bool = False,
+    ):
+        """Renders full-opacity Markdown immediately (used for cached loads and user prompts)."""
+        self._anim_timer.stop()
+        self._fade_spans.clear()
+        self._char_budget = 0.0
+        self._target_md = markdown_text or ""
+        self._visible_len = len(self._target_md)
+
+        bar = self.verticalScrollBar()
+        was_at_bottom = (bar.maximum() == 0) or (bar.value() >= bar.maximum() - 16)
+        saved_scroll = bar.value()
+
+        self._programmatic_scroll = True
+        try:
+            theme.render_markdown(self, self._target_md)
+            self._prev_doc_len = self._doc_char_len()
+            if force_scroll_bottom or (preserve_scroll and was_at_bottom):
+                bar.setValue(bar.maximum())
+                self._stick_to_bottom = True
+            elif preserve_scroll:
+                bar.setValue(min(saved_scroll, bar.maximum()))
+                self._stick_to_bottom = False
+            else:
+                bar.setValue(0)
+                self._stick_to_bottom = False
+        finally:
+            self._programmatic_scroll = False
+
+    def stream_markdown(self, markdown_text: str):
+        """Updates the target Markdown string and glides/fades newly arrived text in smoothly."""
+        text = markdown_text or ""
+        self._target_md = text
+
+        # Handle sanitization regexes shrinking earlier text cleanly
+        if len(text) < self._visible_len:
+            self._visible_len = len(text)
+            self._fade_spans.clear()
+            self._render_html_slice(time.perf_counter(), record_fade=False)
+
+        self._ensure_anim_running()
+
+    def finish_streaming(self, final_markdown: str, force_scroll_bottom: bool = False):
+        """
+        Supplies the final sanitized text and lets any remaining buffered characters
+        finish gliding and fading in smoothly instead of snapping abruptly.
+        """
+        if force_scroll_bottom:
+            self._stick_to_bottom = True
+        self.stream_markdown(final_markdown)
+
+    def _advance_visible_len(self, dt: float) -> bool:
+        backlog = len(self._target_md) - self._visible_len
+        if backlog <= 0:
+            self._char_budget = 0.0
+            return False
+
+        # Smooth frame-rate-independent pace + adaptive exponential catch-up on bursts
+        catchup = backlog * (1.0 - math.exp(-15.0 * dt))
+        base_pace = 95.0 * dt
+        self._char_budget += max(base_pace, catchup)
+
+        step = int(self._char_budget)
+        if step <= 0:
+            return False
+
+        self._char_budget -= step
+        new_len = min(len(self._target_md), self._visible_len + step)
+
+        # Avoid pausing right on bare inline Markdown delimiters (e.g. half of '**')
+        while (
+            new_len < len(self._target_md)
+            and self._target_md[new_len - 1] in _SYNTAX_SKIP_CHARS
+            and (new_len - self._visible_len) < 12
+        ):
+            new_len += 1
+
+        self._visible_len = new_len
+        return True
+
+    def _render_html_slice(self, now: float, record_fade: bool = True):
+        bar = self.verticalScrollBar()
+        saved_scroll = bar.value()
+        doc_before = self._prev_doc_len
+        visible_md = self._target_md[: self._visible_len]
+
+        t0 = time.perf_counter()
+        self._programmatic_scroll = True
+        try:
+            if not visible_md:
+                self.clear()
+            else:
+                self.setHtml(theme.markdown_to_body_html(visible_md))
+
+            doc_after = self._doc_char_len()
+
+            if record_fade and doc_after > doc_before:
+                self._fade_spans.append((doc_before, doc_after, now))
+            elif doc_after < doc_before:
+                self._fade_spans = [
+                    (s, min(e, doc_after), b)
+                    for s, e, b in self._fade_spans
+                    if s < doc_after
+                ]
+
+            self._prev_doc_len = doc_after
+
+            # Keep scroll steady; smooth glide toward bottom happens right after
+            bar.setValue(min(saved_scroll, bar.maximum()))
+        finally:
+            self._programmatic_scroll = False
+
+        render_sec = time.perf_counter() - t0
+        self._last_html_render_time = now
+        # Full native FPS for normal docs; auto-protects UI thread on huge transcripts
+        self._min_html_interval = 0.0 if render_sec < 0.004 else min(0.032, render_sec * 2.0)
+
+    def _apply_fade_spans(self, now: float):
+        if not self._fade_spans:
+            return
+
+        doc = self.document()
+        doc_len = self._doc_char_len()
+        if doc_len <= 0:
+            self._fade_spans.clear()
+            return
+
+        cursor = QTextCursor(doc)
+        remaining: list[tuple[int, int, float]] = []
+
+        cursor.beginEditBlock()
+        try:
+            for start, end, birth in self._fade_spans:
+                clamped_start = max(0, min(start, doc_len))
+                clamped_end = max(clamped_start, min(end, doc_len))
+                if clamped_start >= clamped_end:
+                    continue
+
+                elapsed = now - birth
+                t = min(1.0, max(0.0, elapsed / self.FADE_DURATION_SEC))
+                if t >= 1.0:
+                    alpha = 255
+                else:
+                    # Cubic ease-out for crisp, natural fade-in; min alpha keeps RGB intact
+                    eased = 1.0 - (1.0 - t) ** 3
+                    alpha = max(18, int(round(255 * eased)))
+                    remaining.append((clamped_start, clamped_end, birth))
+
+                self._set_span_alpha(cursor, clamped_start, clamped_end, alpha)
+        finally:
+            cursor.endEditBlock()
+
+        self._fade_spans = remaining
+
+    @staticmethod
+    def _set_span_alpha(cursor: QTextCursor, start: int, end: int, alpha: int):
+        """
+        Updates only the alpha channel across [start, end), grouping consecutive
+        characters with identical RGB colors so bold/heading/code colors stay intact.
+        """
+        pos = start
+        while pos < end:
+            # Position pos + 1 inspects the character format AT index `pos`
+            cursor.setPosition(pos + 1)
+            cur_fmt = cursor.charFormat()
+            if cur_fmt.hasProperty(QTextFormat.Property.ForegroundBrush):
+                col = cur_fmt.foreground().color()
+                rgb = (col.red(), col.green(), col.blue()) if col.isValid() else _FALLBACK_RGB
+            else:
+                rgb = _FALLBACK_RGB
+
+            run_end = pos + 1
+            while run_end < end:
+                cursor.setPosition(run_end + 1)
+                next_fmt = cursor.charFormat()
+                if next_fmt.hasProperty(QTextFormat.Property.ForegroundBrush):
+                    ncol = next_fmt.foreground().color()
+                    nrgb = (
+                        (ncol.red(), ncol.green(), ncol.blue())
+                        if ncol.isValid()
+                        else _FALLBACK_RGB
+                    )
+                else:
+                    nrgb = _FALLBACK_RGB
+                if nrgb != rgb:
+                    break
+                run_end += 1
+
+            cursor.setPosition(pos)
+            cursor.setPosition(run_end, QTextCursor.MoveMode.KeepAnchor)
+            new_fmt = QTextCharFormat()
+            new_fmt.setForeground(QColor(rgb[0], rgb[1], rgb[2], alpha))
+            cursor.mergeCharFormat(new_fmt)
+            pos = run_end
+
+    def _glide_scroll_bottom(self, dt: float) -> bool:
+        """Smoothly eases the scrollbar to the bottom. Returns True if still moving."""
+        if not self._stick_to_bottom:
+            return False
+        bar = self.verticalScrollBar()
+        diff = bar.maximum() - bar.value()
+        if diff <= 0:
+            return False
+        if diff <= 2:
+            self._set_scroll_value(bar.maximum())
+            return False
+
+        step = max(1, int(math.ceil(diff * (1.0 - math.exp(-20.0 * dt)))))
+        self._set_scroll_value(bar.value() + step)
+        return bar.value() < bar.maximum()
+
+    def _on_anim_tick(self):
+        now = time.perf_counter()
+        dt = min(0.05, max(0.001, now - self._last_tick_time))
+        self._last_tick_time = now
+
+        # 1. Advance paced Markdown reveal & render HTML if due
+        if self._visible_len < len(self._target_md):
+            if (now - self._last_html_render_time) >= self._min_html_interval:
+                if self._advance_visible_len(dt):
+                    self._render_html_slice(now, record_fade=True)
+
+        # 2. Animate per-character fade-in on newly revealed spans (full native FPS)
+        if self._fade_spans:
+            self._apply_fade_spans(now)
+
+        # 3. Smoothly chase bottom scroll on new wrapped lines
+        still_scrolling = self._glide_scroll_bottom(dt)
+
+        # 4. Stop timer when completely caught up so idle CPU stays at 0%
+        if (
+            self._visible_len >= len(self._target_md)
+            and not self._fade_spans
+            and not still_scrolling
+        ):
+            self._anim_timer.stop()
+
+
+def _create_icon_title(
+    icon_name: str, text: str, color: str, object_name: str = "SectionTitle", size: int = 16
+) -> tuple[QWidget, QLabel]:
+    """Creates a tight horizontal icon + label header and returns (container, text_label)."""
+    container = QWidget()
+    row = QHBoxLayout(container)
+    row.setContentsMargins(0, 0, 0, 0)
+    row.setSpacing(7)
+
+    icon_lbl = QLabel()
+    icon_lbl.setPixmap(icons.get_pixmap(icon_name, color, size))
+    icon_lbl.setFixedSize(size, size)
+
+    text_lbl = QLabel(text)
+    text_lbl.setObjectName(object_name)
+
+    row.addWidget(icon_lbl)
+    row.addWidget(text_lbl)
+    row.addStretch()
+    return container, text_lbl
+
+
+def _create_page_banner(title: str, subtitle: str, right_widget: QWidget = None) -> QFrame:
+    """Creates a standardized metallic top banner for each chamber."""
+    banner = QFrame()
+    banner.setObjectName("PageBanner")
+    banner_layout = QHBoxLayout(banner)
+    banner_layout.setContentsMargins(24, 16, 24, 16)
+
+    text_col = QVBoxLayout()
+    text_col.setSpacing(2)
+    title_lbl = QLabel(title)
+    title_lbl.setObjectName("PageTitle")
+    sub_lbl = QLabel(subtitle)
+    sub_lbl.setObjectName("PageSubtitle")
+    text_col.addWidget(title_lbl)
+    text_col.addWidget(sub_lbl)
+
+    banner_layout.addLayout(text_col)
+    banner_layout.addStretch()
+    if right_widget:
+        banner_layout.addWidget(right_widget)
+
+    return banner
+
+
+def _create_relic_browser(placeholder: str) -> QTextBrowser:
+    """Creates a styled read-only QTextBrowser configured for Markdown HTML output."""
+    browser = QTextBrowser()
+    browser.setObjectName("RelicDisplay")
+    browser.setReadOnly(True)
+    browser.setOpenExternalLinks(True)
+    browser.setUndoRedoEnabled(False)
+    browser.setPlaceholderText(placeholder)
+    theme.style_markdown_editor(browser)
+    return browser
+
+class RelicDateButton(QPushButton):
+    """Read-only Copper-Bronze date button with a custom Reliquary calendar popup."""
+
+    def __init__(self, initial_date: QDate = None, parent=None):
+        super().__init__(parent)
+        self._date = (
+            initial_date if (initial_date and initial_date.isValid()) else QDate.currentDate()
+        )
+        self.setObjectName("RelicDateButton")
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setIcon(icons.get_icon("calendar", theme.BRONZE_BRIGHT, 14))
+        self.setIconSize(QSize(14, 14))
+        self.setFixedWidth(140)
+
+        self._menu = QMenu(self)
+        self._menu.setObjectName("CalendarPopupMenu")
+
+        popup_container = QWidget(self._menu)
+        popup_layout = QVBoxLayout(popup_container)
+        popup_layout.setContentsMargins(6, 6, 6, 6)
+        popup_layout.setSpacing(6)
+
+        # --- Custom Month & Year Navigation Bar ---
+        nav_row = QHBoxLayout()
+        nav_row.setContentsMargins(0, 0, 0, 0)
+        nav_row.setSpacing(4)
+
+        self._prev_month_btn = self._make_nav_btn("chevron_left", lambda: self._shift_month(-1))
+        self._month_label = QLabel()
+        self._month_label.setObjectName("CalendarMonthLabel")
+        self._month_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._month_label.setFixedWidth(92)
+        self._next_month_btn = self._make_nav_btn("chevron_right", lambda: self._shift_month(1))
+
+        self._prev_year_btn = self._make_nav_btn("chevron_left", lambda: self._shift_year(-1))
+        self._year_label = QLabel()
+        self._year_label.setObjectName("CalendarYearLabel")
+        self._year_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._year_label.setFixedWidth(48)
+        self._next_year_btn = self._make_nav_btn("chevron_right", lambda: self._shift_year(1))
+
+        nav_row.addWidget(self._prev_month_btn)
+        nav_row.addWidget(self._month_label)
+        nav_row.addWidget(self._next_month_btn)
+        nav_row.addStretch()
+        nav_row.addWidget(self._prev_year_btn)
+        nav_row.addWidget(self._year_label)
+        nav_row.addWidget(self._next_year_btn)
+
+        # --- Day Grid (Built-in Navigation Bar Hidden) ---
+        self._calendar = QCalendarWidget(popup_container)
+        self._calendar.setNavigationBarVisible(False)
+        self._calendar.setGridVisible(False)
+        self._calendar.setVerticalHeaderFormat(
+            QCalendarWidget.VerticalHeaderFormat.NoVerticalHeader
+        )
+        self._calendar.clicked.connect(self._on_date_picked)
+        self._style_calendar_formats()
+
+        popup_layout.addLayout(nav_row)
+        popup_layout.addWidget(self._calendar)
+
+        action = QWidgetAction(self._menu)
+        action.setDefaultWidget(popup_container)
+        self._menu.addAction(action)
+
+        self._sync_ui()
+        self.clicked.connect(self._open_calendar)
+
+    def _make_nav_btn(self, icon_name: str, callback) -> QPushButton:
+        btn = QPushButton()
+        btn.setObjectName("CalendarNavButton")
+        btn.setIcon(icons.get_icon(icon_name, theme.BRONZE_BRIGHT, 14))
+        btn.setIconSize(QSize(14, 14))
+        btn.setFixedSize(26, 26)
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        btn.clicked.connect(callback)
+        return btn
+
+    def _style_calendar_formats(self):
+        """Replaces Qt's default bright-red weekends with the Reliquary palette."""
+        header_fmt = QTextCharFormat()
+        header_fmt.setForeground(QColor(theme.SILVER_MUTED))
+        header_fmt.setBackground(QColor(theme.BG_SURFACE))
+        self._calendar.setHeaderTextFormat(header_fmt)
+
+        weekend_fmt = QTextCharFormat()
+        weekend_fmt.setForeground(QColor(theme.BRONZE_BRIGHT))
+        self._calendar.setWeekdayTextFormat(Qt.DayOfWeek.Saturday, weekend_fmt)
+        self._calendar.setWeekdayTextFormat(Qt.DayOfWeek.Sunday, weekend_fmt)
+
+    def date(self) -> QDate:
+        return self._date
+
+    def setDate(self, new_date: QDate):
+        if new_date and new_date.isValid():
+            self._date = new_date
+            self._sync_ui()
+
+    def _sync_ui(self):
+        self.setText(f"  {self._date.toString('yyyy-MM-dd')}")
+        self._month_label.setText(self._date.toString("MMMM"))
+        self._year_label.setText(str(self._date.year()))
+        self._calendar.setSelectedDate(self._date)
+        self._calendar.setCurrentPage(self._date.year(), self._date.month())
+
+    def _shift_month(self, delta: int):
+        self.setDate(self._date.addMonths(delta))
+
+    def _shift_year(self, delta: int):
+        self.setDate(self._date.addYears(delta))
+
+    def _open_calendar(self):
+        self._sync_ui()
+        self._menu.popup(self.mapToGlobal(QPoint(0, self.height() + 4)))
+
+    def _on_date_picked(self, chosen_date: QDate):
+        self.setDate(chosen_date)
+        self._menu.close()
+
+class WritePage(QWidget):
+    """Page for composing new journal entries or editing existing ones."""
+    # Emits (raw_title, tags, content, described_date_str)
+    save_requested = Signal(str, str, str, str)
+    cancel_edit_requested = Signal()
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._build_ui()
+
+    def _build_ui(self):
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # --- Top Chamber Banner (Plain Engraved Status Text) ---
+        self.mode_status_label = QLabel("New Inscription")
+        self.mode_status_label.setObjectName("InscriptionStatus")
+        banner = _create_page_banner(
+            "Inscribe Relic",
+            "Record thoughts, memories, and reflections into plaintext Markdown relics.",
+            self.mode_status_label,
+        )
+        root_layout.addWidget(banner)
+
+        # --- Main Content Area ---
+        body_widget = QWidget()
+        layout = QVBoxLayout(body_widget)
+        layout.setContentsMargins(24, 18, 24, 20)
+        layout.setSpacing(14)
+
+        # 1. Metadata Pedestal Card (Date in Copper-Bronze, Title, Tags)
+        meta_card = QFrame()
+        meta_card.setObjectName("RelicCard")
+        meta_layout = QHBoxLayout(meta_card)
+        meta_layout.setContentsMargins(16, 12, 16, 12)
+        meta_layout.setSpacing(16)
+
+        # Date column
+        date_col = QVBoxLayout()
+        date_col.setSpacing(4)
+        date_lbl = QLabel("RELIC DATE")
+        date_lbl.setObjectName("FieldLabel")
+        self.date_picker = RelicDateButton(QDate.currentDate())
+        date_col.addWidget(date_lbl)
+        date_col.addWidget(self.date_picker)
+
+        # Title column
+        title_col = QVBoxLayout()
+        title_col.setSpacing(4)
+        title_lbl = QLabel("INSCRIPTION TITLE")
+        title_lbl.setObjectName("FieldLabel")
+        self.title_input = QLineEdit()
+        self.title_input.setPlaceholderText("Untitled Relic (Optional)")
+        title_col.addWidget(title_lbl)
+        title_col.addWidget(self.title_input)
+
+        # Tags column
+        tags_col = QVBoxLayout()
+        tags_col.setSpacing(4)
+        tags_lbl = QLabel("SIGILS & TAGS")
+        tags_lbl.setObjectName("FieldLabel")
+        self.tags_input = QLineEdit()
+        self.tags_input.setPlaceholderText("#journal #reflection (defaults to #journal)")
+        tags_col.addWidget(tags_lbl)
+        tags_col.addWidget(self.tags_input)
+
+        meta_layout.addLayout(date_col)
+        meta_layout.addLayout(title_col, stretch=3)
+        meta_layout.addLayout(tags_col, stretch=2)
+        layout.addWidget(meta_card)
+
+        # 2. Manuscript Editor Card
+        editor_card = QFrame()
+        editor_card.setObjectName("RelicCard")
+        editor_layout = QVBoxLayout(editor_card)
+        editor_layout.setContentsMargins(14, 12, 14, 14)
+        editor_layout.setSpacing(8)
+
+        editor_header = QHBoxLayout()
+        manuscript_lbl = QLabel("MANUSCRIPT")
+        manuscript_lbl.setObjectName("FieldLabel")
+        self.word_count_lbl = QLabel("0 words  •  0 characters")
+        self.word_count_lbl.setObjectName("PageSubtitle")
+        editor_header.addWidget(manuscript_lbl)
+        editor_header.addStretch()
+        editor_header.addWidget(self.word_count_lbl)
+
+        self.editor = QTextEdit()
+        self.editor.setObjectName("ManuscriptEditor")
+        self.editor.setPlaceholderText("Clear your mind and inscribe your thoughts here...")
+        self.editor.textChanged.connect(self._update_word_count)
+
+        editor_layout.addLayout(editor_header)
+        editor_layout.addWidget(self.editor, stretch=1)
+        layout.addWidget(editor_card, stretch=1)
+
+        # 3. Bottom Action Bar
+        button_layout = QHBoxLayout()
+        button_layout.setSpacing(12)
+
+        self.cancel_edit_btn = QPushButton("  Cancel Edit")
+        self.cancel_edit_btn.setObjectName("RelicToolButton")
+        self.cancel_edit_btn.setIcon(icons.get_icon("close", theme.BRONZE_BRIGHT, 14))
+        self.cancel_edit_btn.setIconSize(QSize(14, 14))
+        self.cancel_edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.cancel_edit_btn.setVisible(False)
+        self.cancel_edit_btn.clicked.connect(self.cancel_edit_requested.emit)
+
+        self.save_btn = QPushButton("  Seal into Relaiquary")
+        self.save_btn.setObjectName("GoldButton")
+        self.save_btn.setIcon(icons.get_icon("seal", theme.BG_ABYSS, 15))
+        self.save_btn.setIconSize(QSize(15, 15))
+        self.save_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.save_btn.clicked.connect(self._on_save_clicked)
+
+        button_layout.addStretch()
+        button_layout.addWidget(self.cancel_edit_btn)
+        button_layout.addWidget(self.save_btn)
+
+        layout.addLayout(button_layout)
+        root_layout.addWidget(body_widget, stretch=1)
+
+    def _update_word_count(self):
+        text = self.editor.toPlainText().strip()
+        chars = len(text)
+        words = len(text.split()) if text else 0
+        self.word_count_lbl.setText(f"{words} words  •  {chars} characters")
+
+    def _on_save_clicked(self):
+        content = self.editor.toPlainText().strip()
+        if not content:
+            return
+        raw_title = self.title_input.text().strip()
+        tags = self.tags_input.text().strip()
+        described_date_str = self.date_picker.date().toString("yyyy-MM-dd")
+        self.save_requested.emit(raw_title, tags, content, described_date_str)
+
+    def prep_new_entry(self):
+        """Resets inputs and unlocks the date picker for a brand new journal entry."""
+        self.date_picker.setDate(QDate.currentDate())
+        self.date_picker.setEnabled(True)
+        self.title_input.clear()
+        self.tags_input.clear()
+        self.editor.clear()
+        self.mode_status_label.setText("New Inscription")
+        self.save_btn.setText("  Seal into Relaiquary")
+        self.cancel_edit_btn.setVisible(False)
+        self.editor.setFocus()
+
+    def load_entry_for_edit(self, filename: str, title: str, tags: str, content: str):
+        """
+        Populates the editor with an existing entry's data, displays the date
+        from its filename, and locks the date picker so it cannot be changed.
+        """
+        self.editor.setPlainText(content)
+        self.title_input.setText(title)
+        self.tags_input.setText(tags)
+
+        # Read the entry's described date strictly from its filename
+        date_part, _, _, _ = storage.parse_filename(filename)
+        if date_part:
+            saved_date = QDate.fromString(date_part, "yyyy-MM-dd")
+            if saved_date.isValid():
+                self.date_picker.setDate(saved_date)
+
+        # Lock the date picker so the entry's date cannot be modified on edit
+        self.date_picker.setEnabled(False)
+        self.mode_status_label.setText(f"Editing Relic  •  {date_part or filename}")
+        self.save_btn.setText("  Reforge Relic")
+        self.cancel_edit_btn.setVisible(True)
+
+
+class InsightsPage(QWidget):
+    """Page displaying Entry, Weekly, and Monthly AI syntheses alongside Vault Chat."""
+    chat_submitted = Signal(str)
+    regenerate_requested = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._build_ui()
+
+    def _create_horizon_card(
+        self,
+        icon_name: str,
+        title_text: str,
+        subtitle_text: str,
+        scope: str,
+        browser: StreamingMarkdownBrowser,
+    ) -> QFrame:
+        """Builds an ornate Reliquary card for a specific temporal insight horizon."""
+        card = QFrame()
+        card.setObjectName("RelicCard")
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(14, 12, 14, 14)
+        card_layout.setSpacing(8)
+
+        header_row = QHBoxLayout()
+        title_col = QVBoxLayout()
+        title_col.setSpacing(2)
+
+        title_widget, _ = _create_icon_title(icon_name, title_text, theme.GOLD_PRIMARY, size=15)
+        sub_lbl = QLabel(subtitle_text)
+        sub_lbl.setObjectName("FieldLabel")
+        title_col.addWidget(title_widget)
+        title_col.addWidget(sub_lbl)
+
+        regen_btn = QPushButton("  Distill")
+        regen_btn.setObjectName("RelicToolButton")
+        regen_btn.setIcon(icons.get_icon("refresh", theme.BRONZE_BRIGHT, 14))
+        regen_btn.setIconSize(QSize(14, 14))
+        regen_btn.setToolTip(f"Regenerate {title_text}")
+        regen_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        regen_btn.clicked.connect(lambda _checked=False, s=scope: self.regenerate_requested.emit(s))
+
+        header_row.addLayout(title_col)
+        header_row.addStretch()
+        header_row.addWidget(regen_btn)
+
+        card_layout.addLayout(header_row)
+        card_layout.addWidget(browser, stretch=1)
+        return card
+
+    def _build_ui(self):
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # --- Horizon Filter Pill Bar in Banner ---
+        filter_bar = QWidget()
+        filter_layout = QHBoxLayout(filter_bar)
+        filter_layout.setContentsMargins(0, 0, 0, 0)
+        filter_layout.setSpacing(6)
+
+        self.btn_view_all = QPushButton("  All Horizons")
+        self.btn_view_entry = QPushButton("  Latest Relic")
+        self.btn_view_weekly = QPushButton("  Weekly Arc")
+        self.btn_view_monthly = QPushButton("  Monthly Synthesis")
+
+        self.horizon_button_specs = {
+            "all": (self.btn_view_all, "grid"),
+            "entry": (self.btn_view_entry, "spark"),
+            "weekly": (self.btn_view_weekly, "moon"),
+            "monthly": (self.btn_view_monthly, "sun"),
+        }
+
+        for mode_key, (btn, _icon_name) in self.horizon_button_specs.items():
+            btn.setObjectName("HorizonTab")
+            btn.setIconSize(QSize(14, 14))
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.clicked.connect(lambda _checked=False, k=mode_key: self._set_horizon_view_mode(k))
+            filter_layout.addWidget(btn)
+
+        banner = _create_page_banner(
+            "Divinations & Oracle",
+            "Multi-horizon psychological syntheses and semantic communion with your past.",
+            filter_bar,
+        )
+        root_layout.addWidget(banner)
+
+        # --- Vertical Splitter: Top (Horizons) / Bottom (Oracle Chat) ---
+        main_splitter = QSplitter(Qt.Orientation.Vertical)
+        main_splitter.setContentsMargins(20, 16, 20, 18)
+
+        # 1. Top Section: Three Temporal Horizons in a Horizontal Splitter
+        self.horizons_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        self.entry_insight_display = StreamingMarkdownBrowser(
+            "Analysis of your latest inscribed relic will materialize here..."
+        )
+        self.card_entry = self._create_horizon_card(
+            "spark",
+            "Latest Relic",
+            "SINGLE ENTRY REFLECTION",
+            "entry",
+            self.entry_insight_display,
+        )
+
+        self.weekly_insight_display = StreamingMarkdownBrowser(
+            "Weekly emotional arc (past 7 days) will synthesize automatically..."
+        )
+        self.card_weekly = self._create_horizon_card(
+            "moon",
+            "Weekly Arc",
+            "PAST 7 DAYS SYNTHESIS",
+            "weekly",
+            self.weekly_insight_display,
+        )
+
+        self.monthly_insight_display = StreamingMarkdownBrowser(
+            "Monthly thematic evolution (past 30 days) will synthesize automatically..."
+        )
+        self.card_monthly = self._create_horizon_card(
+            "sun",
+            "Monthly Synthesis",
+            "PAST 30 DAYS EVOLUTION",
+            "monthly",
+            self.monthly_insight_display,
+        )
+
+        self.horizon_cards = {
+            "entry": self.card_entry,
+            "weekly": self.card_weekly,
+            "monthly": self.card_monthly,
+        }
+
+        self.horizons_splitter.addWidget(self.card_entry)
+        self.horizons_splitter.addWidget(self.card_weekly)
+        self.horizons_splitter.addWidget(self.card_monthly)
+        self.horizons_splitter.setSizes([330, 330, 330])
+
+        # 2. Bottom Section: Oracle Chamber (Vault Chat)
+        oracle_card = QFrame()
+        oracle_card.setObjectName("RelicCard")
+        oracle_layout = QVBoxLayout(oracle_card)
+        oracle_layout.setContentsMargins(16, 12, 16, 14)
+        oracle_layout.setSpacing(10)
+
+        oracle_header = QHBoxLayout()
+        oracle_title_col = QVBoxLayout()
+        oracle_title_col.setSpacing(2)
+        oracle_title_widget, _ = _create_icon_title(
+            "sparkles", "Converse with the Reliquary", theme.GOLD_PRIMARY, size=16
+        )
+        oracle_sub = QLabel(
+            "LOCAL RAG ORACLE  •  RETRIEVES RELEVANT MEMORIES TO ANSWER YOUR QUESTIONS"
+        )
+        oracle_sub.setObjectName("FieldLabel")
+        oracle_title_col.addWidget(oracle_title_widget)
+        oracle_title_col.addWidget(oracle_sub)
+        oracle_header.addLayout(oracle_title_col)
+        oracle_header.addStretch()
+
+        self.chat_display = StreamingMarkdownBrowser(
+            "Inquire of your past entries... (e.g., 'What recurring anxieties or breakthroughs have I had recently?')"
+        )
+
+        chat_input_layout = QHBoxLayout()
+        chat_input_layout.setSpacing(10)
+        self.chat_input = QLineEdit()
+        self.chat_input.setPlaceholderText("Ask the Reliquary a question about your past...")
+        self.chat_send_btn = QPushButton("  Inquire")
+        self.chat_send_btn.setObjectName("GoldButton")
+        self.chat_send_btn.setIcon(icons.get_icon("send", theme.BG_ABYSS, 14))
+        self.chat_send_btn.setIconSize(QSize(14, 14))
+        self.chat_send_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.chat_send_btn.clicked.connect(self._on_chat_send)
+        self.chat_input.returnPressed.connect(self._on_chat_send)
+
+        chat_input_layout.addWidget(self.chat_input, stretch=1)
+        chat_input_layout.addWidget(self.chat_send_btn)
+
+        oracle_layout.addLayout(oracle_header)
+        oracle_layout.addWidget(self.chat_display, stretch=1)
+        oracle_layout.addLayout(chat_input_layout)
+
+        main_splitter.addWidget(self.horizons_splitter)
+        main_splitter.addWidget(oracle_card)
+        main_splitter.setSizes([380, 340])
+
+        root_layout.addWidget(main_splitter, stretch=1)
+
+        self.display_map: dict[str, StreamingMarkdownBrowser] = {
+            "entry": self.entry_insight_display,
+            "weekly": self.weekly_insight_display,
+            "monthly": self.monthly_insight_display,
+        }
+
+        # Default to showing all 3 horizons side-by-side
+        self._set_horizon_view_mode("all")
+
+    def _set_horizon_view_mode(self, mode: str):
+        """Switches between viewing all 3 horizon cards side-by-side or focusing on one."""
+        for key, (btn, icon_name) in self.horizon_button_specs.items():
+            is_active = (key == mode)
+            btn.setProperty("active", "true" if is_active else "false")
+            icon_color = theme.BRONZE_BRIGHT if is_active else theme.SILVER_MUTED
+            btn.setIcon(icons.get_icon(icon_name, icon_color, 14))
+            btn.style().unpolish(btn)
+            btn.style().polish(btn)
+
+        for scope, card in self.horizon_cards.items():
+            card.setVisible(mode == "all" or mode == scope)
+
+    def _on_chat_send(self):
+        user_text = self.chat_input.text().strip()
+        if not user_text:
+            return
+        self.chat_input.clear()
+        self.set_chat_input_enabled(False)
+        self.chat_submitted.emit(user_text)
+
+    def set_chat_input_enabled(self, enabled: bool):
+        """Enables or disables the chat input bar during streaming."""
+        self.chat_input.setDisabled(not enabled)
+        self.chat_send_btn.setDisabled(not enabled)
+        if enabled:
+            self.chat_input.setFocus()
+
+    def schedule_insight_markdown(self, scope: str, markdown_text: str):
+        """Streams updated insight Markdown smoothly at native refresh rate with fade-in."""
+        widget = self.display_map.get(scope)
+        if widget:
+            widget.stream_markdown(markdown_text)
+
+    def finish_insight_markdown(self, scope: str, markdown_text: str):
+        """Lets the final insight characters finish gliding & fading smoothly."""
+        widget = self.display_map.get(scope)
+        if widget:
+            widget.finish_streaming(markdown_text)
+
+    def update_insight_markdown(
+        self, scope: str, markdown_text: str, preserve_scroll: bool = True
+    ):
+        """Immediately renders static/cached insight Markdown at full opacity."""
+        widget = self.display_map.get(scope)
+        if widget:
+            widget.set_markdown_immediate(markdown_text, preserve_scroll=preserve_scroll)
+
+    def set_insight_plain_text(self, scope: str, text: str):
+        """Sets plain placeholder/status text and resets any active stream animation."""
+        widget = self.display_map.get(scope)
+        if widget:
+            widget.set_plain_status(text)
+
+    def schedule_chat_markdown(self, markdown_text: str):
+        """Streams updated chat Markdown smoothly at native refresh rate with fade-in."""
+        self.chat_display.stream_markdown(markdown_text)
+
+    def finish_chat_markdown(self, markdown_text: str):
+        """Lets the final chat reply + divider glide & fade smoothly to completion."""
+        self.chat_display.finish_streaming(markdown_text, force_scroll_bottom=False)
+
+    def update_chat_markdown(self, markdown_text: str, force_scroll_bottom: bool = False):
+        """Immediately updates the chat display (e.g., when appending a new user turn)."""
+        self.chat_display.set_markdown_immediate(
+            markdown_text,
+            preserve_scroll=not force_scroll_bottom,
+            force_scroll_bottom=force_scroll_bottom,
+        )
+
+
+class ArchivePage(QWidget):
+    """Page containing the 2D UMAP Psychic Map and The Vault entry browser."""
+    sync_requested = Signal()
+    entry_selected = Signal(dict)
+    edit_requested = Signal(dict)
+    delete_requested = Signal(str)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.preview_data = None
+        self.current_map_data = []
+        self.last_selected_node_id = None
+        self.loading_step = 0
+
+        self.loading_timer = QTimer(self)
+        self.loading_timer.timeout.connect(self._update_loading_animation)
+
+        self._build_ui()
+
+    @staticmethod
+    def _format_node_label(data: dict) -> str:
+        """Formats a readable date + title label for map tooltips and segment headers."""
+        if not data:
+            return ""
+        date_str = data.get("date_created", "")
+        if not date_str and data.get("filename"):
+            date_str, _, _, _ = storage.parse_filename(data["filename"])
+        title = data.get("title", "")
+        if date_str and title:
+            return f"{date_str} | {title}"
+        return title or date_str or "Untitled"
+
+    def _build_ui(self):
+        root_layout = QVBoxLayout(self)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        # --- Top Banner with Copper-Bronze Sync Button ---
+        self.sync_btn = QPushButton("  Sync Vault Index")
+        self.sync_btn.setObjectName("RelicToolButton")
+        self.sync_btn.setIcon(icons.get_icon("refresh", theme.BRONZE_BRIGHT, 14))
+        self.sync_btn.setIconSize(QSize(14, 14))
+        self.sync_btn.setToolTip("Rebuild SQLite & vector index from Markdown files on disk")
+        self.sync_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.sync_btn.clicked.connect(self.sync_requested.emit)
+
+        banner = _create_page_banner(
+            "The Vault & Psychic Map",
+            "Explore the 2D constellation of your thoughts and browse inscribed relics.",
+            self.sync_btn,
+        )
+        root_layout.addWidget(banner)
+
+        main_splitter = QSplitter(Qt.Orientation.Vertical)
+        main_splitter.setContentsMargins(20, 16, 20, 18)
+
+        # --- TOP HALF: PSYCHIC MAP CARD ---
+        map_card = QFrame()
+        map_card.setObjectName("RelicCard")
+        map_layout = QVBoxLayout(map_card)
+        map_layout.setContentsMargins(14, 10, 14, 12)
+        map_layout.setSpacing(8)
+
+        map_header = QHBoxLayout()
+        map_title_widget, _ = _create_icon_title(
+            "compass", "Psychic Constellation (UMAP Projection)", theme.GOLD_PRIMARY, size=16
+        )
+
+        legend_lbl = QLabel(
+            f"<span style='color:{theme.BRONZE_PRIMARY};'>●</span> Vault Thoughts &nbsp;&nbsp;"
+            f"<span style='color:{theme.SILVER_PEWTER};'>●</span> Selected Relic &nbsp;&nbsp;"
+            f"<span style='color:{theme.GOLD_PRIMARY};'>●</span> Focused Fragment"
+        )
+        legend_lbl.setStyleSheet("font-size: 12px;")
+
+        map_header.addWidget(map_title_widget)
+        map_header.addStretch()
+        map_header.addWidget(legend_lbl)
+        map_layout.addLayout(map_header)
+
+        self.map_stack = QStackedWidget()
+
+        self.loading_label = QLabel(
+            f"<span style='color:{theme.GOLD_PRIMARY}; font-size:15px;'>"
+            "Charting Psychic Constellation</span><br><br>"
+            f"<span style='color:{theme.SILVER_MUTED};'>( ✧ ✧ ✧ )</span>"
+        )
+        self.loading_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.loading_label.setStyleSheet(
+            f"background-color: {theme.BG_ABYSS}; border: 1px solid {theme.SILVER_SUBTLE}; "
+            "border-radius: 6px; font-size: 15px;"
+        )
+
+        self.vector_map = pg.PlotWidget()
+        self.vector_map.setBackground(theme.BG_ABYSS)
+        self.vector_map.hideAxis("left")
+        self.vector_map.hideAxis("bottom")
+        self.vector_map.setAspectLocked(True)
+        self.vector_map.setStyleSheet(
+            f"border: 1px solid {theme.SILVER_SUBTLE}; border-radius: 6px;"
+        )
+
+        # Translucent, borderless scatter nodes so overlapping points stack cleanly
+        self.map_scatter = pg.ScatterPlotItem(
+            size=12,
+            pen=pg.mkPen(None),
+            hoverable=True,
+            hoverPen=pg.mkPen(None),
+            hoverBrush=pg.mkBrush(245, 215, 110, 230),
+            hoverSize=15,
+            tip=lambda x, y, data: self._format_node_label(data),
+        )
+        self.map_scatter.sigClicked.connect(self._on_map_node_clicked)
+        self.vector_map.addItem(self.map_scatter)
+
+        self.map_stack.addWidget(self.loading_label)
+        self.map_stack.addWidget(self.vector_map)
+        map_layout.addWidget(self.map_stack, stretch=1)
+
+        # --- BOTTOM HALF: THE VAULT SPLITTER (LIST + PREVIEW) ---
+        vault_splitter = QSplitter(Qt.Orientation.Horizontal)
+
+        # Left Card: Archive List + Search Bar
+        list_card = QFrame()
+        list_card.setObjectName("RelicCard")
+        list_layout = QVBoxLayout(list_card)
+        list_layout.setContentsMargins(14, 12, 14, 14)
+        list_layout.setSpacing(8)
+
+        list_header = QHBoxLayout()
+        vault_title_widget, _ = _create_icon_title(
+            "vault", "Inscribed Relics", theme.GOLD_PRIMARY, size=15
+        )
+        self.entry_count_lbl = QLabel("0 relics")
+        self.entry_count_lbl.setObjectName("FieldLabel")
+        list_header.addWidget(vault_title_widget)
+        list_header.addStretch()
+        list_header.addWidget(self.entry_count_lbl)
+
+        self.search_input = QLineEdit()
+        self.search_input.setPlaceholderText("Filter relics by date, title, or #tag...")
+        self.search_input.addAction(
+            icons.get_icon("search", theme.SILVER_MUTED, 14),
+            QLineEdit.ActionPosition.LeadingPosition,
+        )
+        self.search_input.textChanged.connect(self._filter_archive_list)
+
+        self.archive_list = QListWidget()
+        self.archive_list.itemClicked.connect(self._on_list_item_clicked)
+
+        list_layout.addLayout(list_header)
+        list_layout.addWidget(self.search_input)
+        list_layout.addWidget(self.archive_list, stretch=1)
+
+        # Right Card: Relic Reader & Actions
+        preview_card = QFrame()
+        preview_card.setObjectName("RelicCard")
+        preview_layout = QVBoxLayout(preview_card)
+        preview_layout.setContentsMargins(14, 12, 14, 14)
+        preview_layout.setSpacing(8)
+
+        preview_header = QHBoxLayout()
+        preview_title_widget, self.preview_title_lbl = _create_icon_title(
+            "scroll", "Relic Inspection", theme.GOLD_PRIMARY, size=15
+        )
+        preview_header.addWidget(preview_title_widget)
+        preview_header.addStretch()
+
+        self.edit_btn = QPushButton("  Edit Relic")
+        self.edit_btn.setObjectName("RelicToolButton")
+        self.edit_btn.setIcon(icons.get_icon("edit", theme.BRONZE_BRIGHT, 14))
+        self.edit_btn.setIconSize(QSize(14, 14))
+        self.edit_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.delete_btn = QPushButton("  Expunge")
+        self.delete_btn.setObjectName("DangerButton")
+        self.delete_btn.setIcon(icons.get_icon("trash", theme.CRIMSON_TEXT, 14))
+        self.delete_btn.setIconSize(QSize(14, 14))
+        self.delete_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+
+        self.edit_btn.clicked.connect(self._on_edit_clicked)
+        self.delete_btn.clicked.connect(self._on_delete_clicked)
+
+        preview_header.addWidget(self.edit_btn)
+        preview_header.addWidget(self.delete_btn)
+
+        self.preview_text = _create_relic_browser(
+            "Select a relic from the Vault or click a node in the Psychic Map to inspect..."
+        )
+
+        preview_layout.addLayout(preview_header)
+        preview_layout.addWidget(self.preview_text, stretch=1)
+
+        vault_splitter.addWidget(list_card)
+        vault_splitter.addWidget(preview_card)
+        vault_splitter.setSizes([340, 620])
+
+        main_splitter.addWidget(map_card)
+        main_splitter.addWidget(vault_splitter)
+        main_splitter.setSizes([270, 450])
+
+        root_layout.addWidget(main_splitter, stretch=1)
+
+    # --- LOADING ANIMATION & MAP RENDERING ---
+    def start_map_loading(self):
+        self.map_stack.setCurrentIndex(0)
+        self.loading_timer.start(250)
+
+    def show_cached_map(self):
+        self.map_stack.setCurrentIndex(1 if self.current_map_data else 0)
+
+    def _update_loading_animation(self):
+        stars = ["✧", "✧", "✧"]
+        stars[self.loading_step] = "<span style='color: transparent;'>✧</span>"
+        star_str = " ".join(stars)
+        self.loading_label.setText(
+            f"<span style='color:{theme.GOLD_PRIMARY}; font-size:15px;'>"
+            "Charting Psychic Constellation</span><br><br>"
+            f"<span style='color:{theme.GOLD_BRIGHT};'>( {star_str} )</span>"
+        )
+        self.loading_step = (self.loading_step + 1) % 3
+
+    def render_map(self, map_data: list[dict]):
+        self.loading_timer.stop()
+        self.last_selected_node_id = None
+
+        # Assign a stable node_id to each point for deterministic overlap cycling
+        for idx, item in enumerate(map_data):
+            item["node_id"] = idx
+
+        self.current_map_data = map_data
+        if not map_data:
+            self.loading_label.setText(
+                f"<span style='color:{theme.SILVER_MUTED};'>"
+                "Inscribe at least three relics or paragraphs to project the Psychic Constellation."
+                "</span>"
+            )
+            self.map_stack.setCurrentIndex(0)
+            return
+
+        self.refresh_map_colors()
+        self.vector_map.autoRange()
+        self.map_stack.setCurrentIndex(1)
+
+    def refresh_map_colors(
+        self,
+        selected_filename: str = None,
+        selected_chunk: str = None,
+        selected_node_id: int = None,
+    ):
+        if not self.current_map_data:
+            return
+
+        base_spots = []
+        file_spots = []
+        active_spots = []
+
+        for item in self.current_map_data:
+            is_same_file = bool(selected_filename and item["filename"] == selected_filename)
+            is_active_node = (
+                (selected_node_id is not None and item.get("node_id") == selected_node_id)
+                or (
+                    selected_node_id is None
+                    and is_same_file
+                    and selected_chunk
+                    and item["chunk_text"] == selected_chunk
+                )
+            )
+
+            if is_active_node:
+                # Saturated Gold (Focused Fragment)
+                spot = {
+                    "pos": (item["x"], item["y"]),
+                    "data": item,
+                    "size": 15,
+                    "brush": pg.mkBrush(245, 195, 35, 240),
+                    "pen": pg.mkPen(None),
+                }
+                active_spots.append(spot)
+            elif is_same_file:
+                # Mid-Tone Pewter/Steel Silver (Selected Relic, slightly translucent)
+                spot = {
+                    "pos": (item["x"], item["y"]),
+                    "data": item,
+                    "size": 13,
+                    "brush": pg.mkBrush(160, 172, 190, 215),
+                    "pen": pg.mkPen(None),
+                }
+                file_spots.append(spot)
+            else:
+                # Saturated Reddish Copper-Bronze with ~50% translucency so circles stack visibly
+                spot = {
+                    "pos": (item["x"], item["y"]),
+                    "data": item,
+                    "size": 11,
+                    "brush": pg.mkBrush(210, 68, 36, 125),
+                    "pen": pg.mkPen(None),
+                }
+                base_spots.append(spot)
+
+        # Render active gold dot last so it always sits on top of overlapping points
+        self.map_scatter.setData(base_spots + file_spots + active_spots)
+
+    def _on_map_node_clicked(self, _plot, points, *_args):
+        if len(points) == 0:
+            return
+
+        # Sort clicked nodes by stable node_id so cycling order stays deterministic
+        clicked_nodes = sorted(
+            (p.data() for p in points if p.data() is not None),
+            key=lambda d: d.get("node_id", 0),
+        )
+        if not clicked_nodes:
+            return
+
+        clicked_ids = [d.get("node_id") for d in clicked_nodes]
+        if self.last_selected_node_id in clicked_ids:
+            next_idx = (clicked_ids.index(self.last_selected_node_id) + 1) % len(clicked_nodes)
+            node_data = clicked_nodes[next_idx]
+        else:
+            node_data = clicked_nodes[0]
+
+        self.last_selected_node_id = node_data.get("node_id")
+
+        self.refresh_map_colors(
+            selected_filename=node_data["filename"],
+            selected_chunk=node_data["chunk_text"],
+            selected_node_id=self.last_selected_node_id,
+        )
+
+        header_label = self._format_node_label(node_data)
+        overlap_note = (
+            f" *(Point {clicked_nodes.index(node_data) + 1} of {len(clicked_nodes)} overlapping)*"
+            if len(clicked_nodes) > 1
+            else ""
+        )
+        self.preview_title_lbl.setText(header_label)
+        preview_content = (
+            f"### {header_label}{overlap_note}\n\n"
+            f"**Constellation Fragment:**\n\n{node_data['chunk_text']}"
+        )
+        theme.render_markdown(self.preview_text, preview_content)
+
+        for i in range(self.archive_list.count()):
+            item = self.archive_list.item(i)
+            entry_data = item.data(Qt.ItemDataRole.UserRole)
+            if entry_data["filename"] == node_data["filename"]:
+                self.archive_list.setCurrentItem(item)
+                self.preview_data = entry_data
+                break
+
+    # --- VAULT LIST OPERATIONS ---
+    def _filter_archive_list(self, query: str):
+        """Filters the archive list items in real time without altering selection state."""
+        q = query.strip().lower()
+        for i in range(self.archive_list.count()):
+            item = self.archive_list.item(i)
+            item.setHidden(bool(q and q not in item.text().lower()))
+
+    def populate_entries(self, entries: list[dict]):
+        self.archive_list.clear()
+        self.preview_text.clear()
+        self.preview_data = None
+        self.preview_title_lbl.setText("Relic Inspection")
+        self.entry_count_lbl.setText(f"{len(entries)} relics")
+
+        for entry in entries:
+            display_text = storage.format_archive_label(entry)
+            item = QListWidgetItem(display_text)
+            item.setData(Qt.ItemDataRole.UserRole, entry)
+            self.archive_list.addItem(item)
+
+        if self.search_input.text().strip():
+            self._filter_archive_list(self.search_input.text())
+
+    def select_entry_by_filename(self, filename: str):
+        for i in range(self.archive_list.count()):
+            item = self.archive_list.item(i)
+            if item.data(Qt.ItemDataRole.UserRole)["filename"] == filename:
+                self.archive_list.setCurrentItem(item)
+                self._on_list_item_clicked(item)
+                break
+
+    def _on_list_item_clicked(self, item: QListWidgetItem):
+        self.preview_data = item.data(Qt.ItemDataRole.UserRole)
+        self.last_selected_node_id = None
+        filename = self.preview_data["filename"]
+        header_label = self._format_node_label(self.preview_data)
+        self.preview_title_lbl.setText(header_label)
+        self.refresh_map_colors(selected_filename=filename)
+        self.entry_selected.emit(self.preview_data)
+
+    def set_preview_content(self, content: str):
+        if content is not None:
+            theme.render_markdown(self.preview_text, content)
+        else:
+            self.preview_text.setPlainText("[ Error: Markdown file not found on disk ]")
+
+    def _on_edit_clicked(self):
+        if self.preview_data:
+            self.edit_requested.emit(self.preview_data)
+
+    def _on_delete_clicked(self):
+        if self.preview_data:
+            self.delete_requested.emit(self.preview_data["filename"])
