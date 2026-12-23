@@ -6,6 +6,7 @@ pixi.lock
 __pycache__/
 .repomixignore
 repomix-output.xml
+.vscode
 
 *.pyc
 *.db
