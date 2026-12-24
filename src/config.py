@@ -14,6 +14,19 @@ LOGO_PATH = os.path.join(ASSETS_DIR, "relaiquary_icon.svg")
 # Default external Vault location: ~/Documents/relaiquary
 DEFAULT_VAULT_DIR = os.path.join(Path.home(), "Documents", "relaiquary")
 
+# Mapping of divination scopes to their enable flags and context budget keys
+INSIGHT_ENABLE_KEYS = {
+    "entry": "ENABLE_ENTRY_INSIGHT",
+    "weekly": "ENABLE_WEEKLY_INSIGHT",
+    "monthly": "ENABLE_MONTHLY_INSIGHT",
+}
+
+INSIGHT_CONTEXT_KEYS = {
+    "entry": ("ENTRY_MAX_CONTEXT", 8192),
+    "weekly": ("WEEKLY_MAX_CONTEXT", 16384),
+    "monthly": ("MONTHLY_MAX_CONTEXT", 32768),
+}
+
 
 def _get_bootstrap_file() -> str:
     """
@@ -35,7 +48,7 @@ BOOTSTRAP_FILE = _get_bootstrap_file()
 
 
 def get_vault_dir() -> str:
-    """Returns the active root Vault directory (contains config.json, relaiquary.db, and entries/)."""
+    """Returns the active root Vault directory (contains config.json, relaiquary.db, entries/, prompts/)."""
     if os.path.exists(BOOTSTRAP_FILE):
         try:
             with open(BOOTSTRAP_FILE, "r", encoding="utf-8") as f:
@@ -74,6 +87,12 @@ def get_db_path() -> str:
 def get_entries_dir() -> str:
     """Returns the path to the entries/ folder inside the active Vault directory."""
     return os.path.join(get_vault_dir(), "entries")
+
+
+def get_prompts_dir(vault_dir: str = None) -> str:
+    """Returns the path to the prompts/ folder inside the specified or active Vault directory."""
+    target_vault = os.path.abspath(os.path.expanduser(vault_dir)) if vault_dir else get_vault_dir()
+    return os.path.join(target_vault, "prompts")
 
 
 def get_default_models_dir(vault_dir: str = None) -> str:
@@ -118,8 +137,16 @@ DEFAULT_CONFIG = {
     "CHAT_TEMPERATURE": 0.6,
     "INSIGHT_TEMPERATURE": 0.7,
 
+    # Active prompt preset ID (corresponds to <VAULT_DIR>/prompts/<id>.md)
+    "PROMPT_PRESET": "empathetic",
+
+    # Enabled Divination horizons
+    "ENABLE_ENTRY_INSIGHT": True,
+    "ENABLE_WEEKLY_INSIGHT": True,
+    "ENABLE_MONTHLY_INSIGHT": True,
+
     # Per-task maximum context lengths (prompt + response tokens)
-    "ENTRY_MAX_CONTEXT": 4096,
+    "ENTRY_MAX_CONTEXT": 8192,
     "WEEKLY_MAX_CONTEXT": 16384,
     "MONTHLY_MAX_CONTEXT": 32768,
     "CHAT_MAX_CONTEXT": 8192,
@@ -198,9 +225,10 @@ def get_models_dir() -> str:
 
 
 def initialize_vault_directories():
-    """Explicitly creates the Vault, entries/, and models/ directories when authorized."""
+    """Explicitly creates the Vault, entries/, prompts/, and models/ directories when authorized."""
     os.makedirs(get_vault_dir(), exist_ok=True)
     os.makedirs(get_entries_dir(), exist_ok=True)
+    os.makedirs(get_prompts_dir(), exist_ok=True)
     os.makedirs(get_models_dir(), exist_ok=True)
 
 
@@ -254,17 +282,31 @@ def get_chat_model_path() -> str:
     return os.path.join(get_models_dir(), settings["CHAT_MODEL_NAME"])
 
 
-def get_max_context_length() -> int:
+def is_insight_enabled(scope: str, cfg: dict = None) -> bool:
+    """Returns True if the given divination scope ('entry', 'weekly', 'monthly') is enabled."""
+    active_cfg = cfg if cfg is not None else settings
+    key = INSIGHT_ENABLE_KEYS.get(scope)
+    if not key:
+        return True
+    return bool(active_cfg.get(key, True))
+
+
+def get_enabled_insight_scopes(cfg: dict = None) -> list[str]:
+    """Returns the ordered list of currently enabled divination scopes."""
+    return [scope for scope in INSIGHT_ENABLE_KEYS if is_insight_enabled(scope, cfg)]
+
+
+def get_max_context_length(cfg: dict = None) -> int:
     """
-    Returns the largest configured context length across all four tasks
-    so the local Llama model allocates sufficient KV cache in VRAM.
+    Returns the largest configured context length across Chat and all ENABLED
+    divination horizons so the local Llama model allocates only the KV cache needed in VRAM.
     """
-    return max(
-        settings.get("ENTRY_MAX_CONTEXT", 4096),
-        settings.get("WEEKLY_MAX_CONTEXT", 16384),
-        settings.get("MONTHLY_MAX_CONTEXT", 32768),
-        settings.get("CHAT_MAX_CONTEXT", 8192),
-    )
+    active_cfg = cfg if cfg is not None else settings
+    candidates = [active_cfg.get("CHAT_MAX_CONTEXT", 8192)]
+    for scope, (ctx_key, default_val) in INSIGHT_CONTEXT_KEYS.items():
+        if is_insight_enabled(scope, active_cfg):
+            candidates.append(active_cfg.get(ctx_key, default_val))
+    return max(candidates)
 
 
 def get_available_models(custom_dir: str = None) -> list[str]:

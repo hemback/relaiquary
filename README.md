@@ -16,8 +16,11 @@ Relaiquary is a local, privacy-first AI journaling application. It combines plai
 - **Plaintext Markdown Entries**
   Entries are saved as standard `.md` files with YAML frontmatter for creation timestamps, edit history, and tags.
 
-- **Multi-Horizon Insights**
-  In the background, Relaiquary generates and caches psychological reflections across three timeframes: your latest single entry, the past week (7 days), and the past month (30 days).
+- **Multi-Horizon Divination (Configurable)**
+  In the background, Relaiquary generates and caches reflections across three timeframes: your latest single entry, the past week (7 days), and the past month (30 days). Each horizon can be individually toggled on or off in **Settings**—disabling larger horizons also reduces local VRAM KV cache usage.
+
+- **Customizable Markdown Prompt Presets**
+  Switch between five built-in analytical voices (`Empathetic`, `Analytical`, `Socratic`, `Actionable`, and `Philosophical`) loaded dynamically from Markdown files in `<your_vault>/prompts/`. Edit existing presets or drop in new `.md` files to create and share your own custom personas.
 
 - **Vault Chat (Local RAG)**
   Ask questions about your past entries. Your entries are split into paragraphs and indexed in a local `sqlite-vec` database so the AI can retrieve relevant memories to answer you. Sending a chat message automatically pauses any running background insight and resumes it afterward.
@@ -99,6 +102,7 @@ your_vault_folder/
 ├── config.json       # Application, model, and prompt settings
 ├── relaiquary.db     # SQLite database (metadata, text chunks, vectors, and cached insights)
 ├── entries/          # Markdown journal files (*.md)
+├── prompts/          # Editable Markdown prompt presets (*.md)
 └── models/           # Default folder for .gguf models
 ```
 

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from datetime import datetime
+import config
 import db
 import storage
 from prompts import clean_ai_text
@@ -105,8 +106,11 @@ class AppController:
 
             entry = db.get_entry_by_filename(new_filename)
             if entry:
-                # Embed and analyze clean body content only (frontmatter excluded)
-                self.ai_engine.queue_embedding_and_insight(entry["id"], content)
+                # Embed clean body content; only queue single-entry divination if enabled
+                if config.is_insight_enabled("entry"):
+                    self.ai_engine.queue_embedding_and_insight(entry["id"], content)
+                else:
+                    self.ai_engine.queue_embedding(entry["id"], content)
 
             return new_filename, True
 
@@ -126,8 +130,11 @@ class AppController:
         storage.write_markdown_atomic(target_filename=new_filename, content=full_content)
         new_entry_id = db.save_metadata(title, entry_date_str, new_filename, final_tags)
 
-        # Embed and analyze clean body content only (frontmatter excluded)
-        self.ai_engine.queue_embedding_and_insight(new_entry_id, content)
+        # Embed clean body content; only queue single-entry divination if enabled
+        if config.is_insight_enabled("entry"):
+            self.ai_engine.queue_embedding_and_insight(new_entry_id, content)
+        else:
+            self.ai_engine.queue_embedding(new_entry_id, content)
 
         return new_filename, False
 

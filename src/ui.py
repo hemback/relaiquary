@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 import config
 import db
 import icons
+import prompts
 import theme
 from console import ConsolePage
 from controller import AppController
@@ -57,10 +58,11 @@ class RelaiquaryApp(QMainWindow):
         self._layout_save_timer.setInterval(500)
         self._layout_save_timer.timeout.connect(self._persist_ui_layout)
 
-        # 1. Verify Vault is unlocked/mounted and load <VAULT_DIR>/config.json
+        # 1. Verify Vault is unlocked/mounted, load <VAULT_DIR>/config.json, and seed presets
         self._ensure_vault_ready_or_prompt()
         config.reload_from_vault()
         db.init_db()
+        prompts.ensure_default_presets(only_if_empty=True)
 
         # Application State
         self.current_file_path = None
@@ -128,8 +130,9 @@ class RelaiquaryApp(QMainWindow):
         main_layout.addWidget(self.sidebar)
         main_layout.addWidget(self.stack, stretch=1)
 
-        # Restore saved window geometry and splitter proportions before showing
+        # Restore saved window geometry, splitter proportions, and enabled horizons before showing
         self._apply_ui_layout_from_config(apply_window_geometry=True)
+        self._sync_enabled_horizons_ui()
         self._layout_loaded = True
 
         # Start AI Engine after UI widgets exist so startup status renders live
@@ -183,7 +186,7 @@ class RelaiquaryApp(QMainWindow):
 
         # --- Navigation Buttons ---
         self.nav_write = QPushButton("  Inscribe")
-        self.nav_insights = QPushButton("  Divinations")
+        self.nav_insights = QPushButton("  Divination")
         self.nav_archive = QPushButton("  Sanctum")
         self.nav_console = QPushButton("  Console")
         self.nav_settings = QPushButton("  Settings")
@@ -265,6 +268,10 @@ class RelaiquaryApp(QMainWindow):
             color = theme.CRIMSON_TEXT if is_alert else theme.GOLD_PRIMARY
             self.engine_status_icon.setPixmap(icons.get_pixmap("spark", color, 12))
 
+    def _sync_enabled_horizons_ui(self):
+        """Updates the Divination view to display only the enabled horizons."""
+        self.page_insights.set_enabled_horizons(config.get_enabled_insight_scopes())
+
     def _ensure_vault_ready_or_prompt(self):
         """
         Ensures the configured Vault is unlocked/mounted before touching disk.
@@ -309,6 +316,7 @@ class RelaiquaryApp(QMainWindow):
             elif clicked == init_btn:
                 config.initialize_vault_directories()
                 config.save_config(config.settings)
+                prompts.ensure_default_presets(only_if_empty=True)
                 break
             elif clicked == quit_btn:
                 sys.exit(0)
@@ -522,7 +530,7 @@ class RelaiquaryApp(QMainWindow):
                 self.map_needs_update = True
                 self.refresh_archive()
 
-                # Clear UI insight displays and regenerate all insights for the remaining vault
+                # Clear UI insight displays and regenerate enabled horizons for the remaining vault
                 for scope in ["entry", "weekly", "monthly"]:
                     self.current_insights[scope] = ""
                     self.page_insights.set_insight_plain_text(scope, "")
@@ -538,7 +546,7 @@ class RelaiquaryApp(QMainWindow):
         # 2. Clear insight boxes for fresh generation
         for scope in ["entry", "weekly", "monthly"]:
             self.current_insights[scope] = ""
-            if scope == "entry":
+            if scope == "entry" and config.is_insight_enabled("entry"):
                 self.page_insights.set_insight_plain_text(
                     scope,
                     "Forging vector embeddings and distilling entry divination...",
@@ -546,7 +554,7 @@ class RelaiquaryApp(QMainWindow):
             else:
                 self.page_insights.set_insight_plain_text(scope, "")
 
-        # 3. Persist to disk, invalidate DB insight cache, and queue entry insight
+        # 3. Persist to disk, invalidate DB insight cache, and queue embedding (+ entry insight if enabled)
         filename, is_update = self.controller.save_entry(
             current_filename=self.current_file_path,
             raw_title=raw_title,
@@ -568,7 +576,7 @@ class RelaiquaryApp(QMainWindow):
             self.page_write.prep_new_entry()
             self.switch_page(self.PAGE_INSIGHTS)
 
-        # 4. Re-queue weekly and monthly syntheses with the updated vault
+        # 4. Re-queue enabled weekly and monthly syntheses with the updated vault
         self.trigger_periodic_analyses()
 
     def rebuild_database(self):
@@ -598,7 +606,7 @@ class RelaiquaryApp(QMainWindow):
     def load_or_generate_insights(self):
         """
         Loads persisted insights from SQLite on startup or vault switch.
-        Only queues background AI generation for scopes not found in the cache.
+        Only loads/queues scopes that are currently enabled in Settings.
         """
         cached = self.controller.get_cached_insights()
 
@@ -607,37 +615,43 @@ class RelaiquaryApp(QMainWindow):
             self.page_insights.set_insight_plain_text(scope, "")
 
         # 1. Latest Entry Insight
-        if cached.get("entry"):
-            self.current_insights["entry"] = cached["entry"]
-            self.page_insights.update_insight_markdown(
-                "entry", cached["entry"], preserve_scroll=False
-            )
-        else:
-            self._queue_latest_entry_analysis()
+        if config.is_insight_enabled("entry"):
+            if cached.get("entry"):
+                self.current_insights["entry"] = cached["entry"]
+                self.page_insights.update_insight_markdown(
+                    "entry", cached["entry"], preserve_scroll=False
+                )
+            else:
+                self._queue_latest_entry_analysis()
 
         # 2. Weekly Insight
-        if cached.get("weekly"):
-            self.current_insights["weekly"] = cached["weekly"]
-            self.page_insights.update_insight_markdown(
-                "weekly", cached["weekly"], preserve_scroll=False
-            )
-        else:
-            self._queue_window_analysis("weekly", 7)
+        if config.is_insight_enabled("weekly"):
+            if cached.get("weekly"):
+                self.current_insights["weekly"] = cached["weekly"]
+                self.page_insights.update_insight_markdown(
+                    "weekly", cached["weekly"], preserve_scroll=False
+                )
+            else:
+                self._queue_window_analysis("weekly", 7)
 
         # 3. Monthly Insight
-        if cached.get("monthly"):
-            self.current_insights["monthly"] = cached["monthly"]
-            self.page_insights.update_insight_markdown(
-                "monthly", cached["monthly"], preserve_scroll=False
-            )
-        else:
-            self._queue_window_analysis("monthly", 30)
+        if config.is_insight_enabled("monthly"):
+            if cached.get("monthly"):
+                self.current_insights["monthly"] = cached["monthly"]
+                self.page_insights.update_insight_markdown(
+                    "monthly", cached["monthly"], preserve_scroll=False
+                )
+            else:
+                self._queue_window_analysis("monthly", 30)
 
     def regenerate_insight(self, scope: str):
         """
-        Manually invalidates and regenerates a single insight scope ('entry', 'weekly', or 'monthly')
-        without interrupting the other scopes.
+        Manually invalidates and regenerates a single enabled insight scope
+        ('entry', 'weekly', or 'monthly') without interrupting the other scopes.
         """
+        if not config.is_insight_enabled(scope):
+            return
+
         # 1. Cancel this specific scope if it is currently streaming or queued
         self.ai_thread.interrupt_scope(scope)
 
@@ -658,12 +672,15 @@ class RelaiquaryApp(QMainWindow):
             self._queue_window_analysis("monthly", 30)
 
     def trigger_periodic_analyses(self):
-        """Forces fresh generation of both weekly (7-day) and monthly (30-day) syntheses."""
+        """Forces fresh generation of enabled weekly (7-day) and monthly (30-day) syntheses."""
         self._queue_window_analysis("weekly", 7)
         self._queue_window_analysis("monthly", 30)
 
     def _queue_latest_entry_analysis(self):
-        """Fetches the newest entry's text from disk and queues an 'entry' insight."""
+        """Fetches the newest entry's text from disk and queues an 'entry' insight if enabled."""
+        if not config.is_insight_enabled("entry"):
+            return
+
         latest_text = self.controller.get_latest_entry_text()
         if latest_text:
             self.current_insights["entry"] = ""
@@ -676,7 +693,10 @@ class RelaiquaryApp(QMainWindow):
             )
 
     def _queue_window_analysis(self, scope: str, days: int):
-        """Helper to compile entries for a given day window and queue the AI task."""
+        """Helper to compile entries for a given day window and queue the AI task if enabled."""
+        if not config.is_insight_enabled(scope):
+            return
+
         compiled_text = self.controller.compile_periodic_context(days)
         if compiled_text:
             self.current_insights[scope] = ""
@@ -780,11 +800,16 @@ class RelaiquaryApp(QMainWindow):
     def apply_saved_settings(self, chosen_vault: str, new_config: dict):
         """
         Safely stops the running AI Engine BEFORE switching the active Vault or saving config,
-        preserving saved UI layout state and guarding unsaved inscriptions on vault switches.
+        preserving saved UI layout state, updating enabled horizons, and refreshing cached
+        insights if the active prompt preset changed.
         """
         old_vault = os.path.abspath(config.get_vault_dir())
         target_vault = os.path.abspath(os.path.expanduser(chosen_vault))
         is_vault_switch = (target_vault != old_vault)
+
+        old_preset = config.settings.get("PROMPT_PRESET", prompts.DEFAULT_PRESET_ID)
+        new_preset = new_config.get("PROMPT_PRESET", prompts.DEFAULT_PRESET_ID)
+        preset_changed = (new_preset != old_preset)
 
         if is_vault_switch and self._has_any_unsaved_work():
             reply = QMessageBox.question(
@@ -817,6 +842,7 @@ class RelaiquaryApp(QMainWindow):
         config.set_vault_dir(chosen_vault)
         config.save_config(final_config)
         config.initialize_vault_directories()
+        prompts.ensure_default_presets(only_if_empty=True)
 
         if is_vault_switch:
             self.current_file_path = None
@@ -824,9 +850,14 @@ class RelaiquaryApp(QMainWindow):
             self.page_write.prep_new_entry()
             self._apply_ui_layout_from_config(apply_window_geometry=False)
 
+        self._sync_enabled_horizons_ui()
         self.page_insights.set_chat_input_enabled(True)
 
         db.init_db()
+        if preset_changed and not is_vault_switch:
+            # Regenerate enabled horizons using the newly selected prompt preset
+            self.controller.invalidate_insights()
+
         self.map_needs_update = True
         self.refresh_archive()
         self._start_new_ai_engine()

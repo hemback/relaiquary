@@ -868,6 +868,7 @@ class InsightsPage(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
+        self._enabled_scopes: list[str] = ["entry", "weekly", "monthly"]
         self._horizon_mode: str = "all"
         self._saved_main_sizes: list[int] = [380, 340]
         self._saved_horizons_sizes: list[int] = [330, 330, 330]
@@ -923,6 +924,7 @@ class InsightsPage(QWidget):
 
         # --- Horizon Filter Pill Bar in Banner ---
         filter_bar = QWidget()
+        self.horizon_filter_bar = filter_bar
         filter_layout = QHBoxLayout(filter_bar)
         filter_layout.setContentsMargins(0, 0, 0, 0)
         filter_layout.setSpacing(6)
@@ -947,7 +949,7 @@ class InsightsPage(QWidget):
             filter_layout.addWidget(btn)
 
         banner = _create_page_banner(
-            "Divinations & Oracle",
+            "Divination & Oracle",
             "Multi-horizon psychological syntheses and semantic communion with your past.",
             filter_bar,
         )
@@ -1072,17 +1074,27 @@ class InsightsPage(QWidget):
             self._initial_layout_applied = True
             QTimer.singleShot(0, self._reapply_saved_splitters)
 
+    def _compute_horizons_splitter_sizes(self) -> list[int]:
+        """Builds splitter sizes for enabled horizons without collapsing visible cards."""
+        if len(self._enabled_scopes) == 3:
+            return list(self._saved_horizons_sizes)
+        return [
+            max(1, size) if scope in self._enabled_scopes else 0
+            for scope, size in zip(("entry", "weekly", "monthly"), self._saved_horizons_sizes)
+        ]
+
     def _reapply_saved_splitters(self):
         self._applying_layout = True
         try:
-            self.main_splitter.setSizes(self._saved_main_sizes)
-            if self._horizon_mode == "all":
-                self.horizons_splitter.setSizes(self._saved_horizons_sizes)
+            if self._enabled_scopes:
+                self.main_splitter.setSizes(self._saved_main_sizes)
+                if self._horizon_mode == "all":
+                    self.horizons_splitter.setSizes(self._compute_horizons_splitter_sizes())
         finally:
             self._applying_layout = False
 
     def _on_main_splitter_moved(self, _pos: int, _index: int):
-        if self._applying_layout:
+        if self._applying_layout or not self._enabled_scopes:
             return
         sizes = self.main_splitter.sizes()
         if len(sizes) == 2 and sum(sizes) > 0:
@@ -1090,7 +1102,11 @@ class InsightsPage(QWidget):
             self.layout_changed.emit()
 
     def _on_horizons_splitter_moved(self, _pos: int, _index: int):
-        if self._applying_layout or self._horizon_mode != "all":
+        if (
+            self._applying_layout
+            or self._horizon_mode != "all"
+            or len(self._enabled_scopes) != 3
+        ):
             return
         sizes = self.horizons_splitter.sizes()
         if len(sizes) == 3 and sum(sizes) > 0:
@@ -1114,7 +1130,8 @@ class InsightsPage(QWidget):
             main_sizes = _sanitize_splitter_sizes(layout.get("insights_main_splitter"), 2)
             if main_sizes is not None:
                 self._saved_main_sizes = main_sizes
-                self.main_splitter.setSizes(main_sizes)
+                if self._enabled_scopes:
+                    self.main_splitter.setSizes(main_sizes)
 
             horizons_sizes = _sanitize_splitter_sizes(
                 layout.get("insights_horizons_splitter"), 3
@@ -1127,17 +1144,66 @@ class InsightsPage(QWidget):
                 mode = "all"
             self._set_horizon_view_mode(mode, emit_change=False)
 
-            if mode == "all":
-                self.horizons_splitter.setSizes(self._saved_horizons_sizes)
+            if mode == "all" and self._enabled_scopes:
+                self.horizons_splitter.setSizes(self._compute_horizons_splitter_sizes())
 
             if not self.isVisible():
                 self._initial_layout_applied = False
         finally:
             self._applying_layout = False
 
+    def set_enabled_horizons(self, enabled_scopes: list[str]):
+        """Shows only enabled divination horizons and collapses the top pane if all are off."""
+        valid = [s for s in ("entry", "weekly", "monthly") if s in enabled_scopes]
+
+        # Snapshot valid proportions before hiding any visible panes
+        if not self._applying_layout and self.isVisible():
+            if self._enabled_scopes:
+                main_sizes = self.main_splitter.sizes()
+                if len(main_sizes) == 2 and sum(main_sizes) > 0:
+                    self._saved_main_sizes = main_sizes
+            if len(self._enabled_scopes) == 3 and self._horizon_mode == "all":
+                h_sizes = self.horizons_splitter.sizes()
+                if len(h_sizes) == 3 and sum(h_sizes) > 0:
+                    self._saved_horizons_sizes = h_sizes
+
+        was_empty = (len(self._enabled_scopes) == 0)
+        self._enabled_scopes = valid
+
+        prev = self._applying_layout
+        self._applying_layout = True
+        try:
+            if not valid:
+                self.horizon_filter_bar.setVisible(False)
+                self.horizons_splitter.setVisible(False)
+                for card in self.horizon_cards.values():
+                    card.setVisible(False)
+                return
+
+            self.horizons_splitter.setVisible(True)
+            show_filter_bar = len(valid) >= 2
+            self.horizon_filter_bar.setVisible(show_filter_bar)
+            self.btn_view_all.setVisible(show_filter_bar)
+
+            for scope in ("entry", "weekly", "monthly"):
+                btn, _ = self.horizon_button_specs[scope]
+                btn.setVisible(scope in valid)
+
+            if self._horizon_mode != "all" and self._horizon_mode not in valid:
+                self._horizon_mode = "all"
+
+            self._set_horizon_view_mode(self._horizon_mode, emit_change=False)
+
+            if was_empty or self.isVisible():
+                self.main_splitter.setSizes(self._saved_main_sizes)
+        finally:
+            self._applying_layout = prev
+
     def _set_horizon_view_mode(self, mode: str, emit_change: bool = True):
-        """Switches between viewing all 3 horizon cards side-by-side or focusing on one."""
+        """Switches between viewing all enabled horizon cards side-by-side or focusing on one."""
         if mode not in self.horizon_button_specs:
+            mode = "all"
+        if mode != "all" and mode not in self._enabled_scopes:
             mode = "all"
 
         # Preserve current 3-column split before collapsing hidden panes
@@ -1145,6 +1211,7 @@ class InsightsPage(QWidget):
             not self._applying_layout
             and self._horizon_mode == "all"
             and mode != "all"
+            and len(self._enabled_scopes) == 3
             and self.isVisible()
         ):
             cur_sizes = self.horizons_splitter.sizes()
@@ -1162,13 +1229,14 @@ class InsightsPage(QWidget):
             btn.style().polish(btn)
 
         for scope, card in self.horizon_cards.items():
-            card.setVisible(mode == "all" or mode == scope)
+            is_enabled = scope in self._enabled_scopes
+            card.setVisible(is_enabled and (mode == "all" or mode == scope))
 
-        if mode == "all":
+        if mode == "all" and self._enabled_scopes:
             prev = self._applying_layout
             self._applying_layout = True
             try:
-                self.horizons_splitter.setSizes(self._saved_horizons_sizes)
+                self.horizons_splitter.setSizes(self._compute_horizons_splitter_sizes())
             finally:
                 self._applying_layout = prev
 

@@ -413,6 +413,33 @@ def get_stylesheet() -> str:
         border: 1px solid {GOLD_BRIGHT};
     }}
 
+    /* Divination Horizon Enable/Disable Toggle in Settings */
+    QPushButton#HorizonToggle {{
+        background-color: {BG_SANCTUM};
+        color: {SILVER_MUTED};
+        border: 1px solid {SILVER_SUBTLE};
+        border-radius: 5px;
+        padding: 6px 12px;
+        font-size: 12px;
+        font-weight: 600;
+        text-align: left;
+    }}
+    QPushButton#HorizonToggle:hover {{
+        background-color: {BG_ELEVATED};
+        color: {SILVER_BRIGHT};
+        border: 1px solid {BRONZE_PRIMARY};
+    }}
+    QPushButton#HorizonToggle[active="true"] {{
+        background-color: {GOLD_TINT};
+        color: {GOLD_BRIGHT};
+        border: 1px solid {GOLD_PRIMARY};
+    }}
+    QPushButton#HorizonToggle[active="true"]:hover {{
+        background-color: #3D3114;
+        color: #FFF7D6;
+        border: 1px solid {GOLD_BRIGHT};
+    }}
+
     /* Horizon Tab / Pill Buttons */
     QPushButton#HorizonTab {{
         background-color: {BG_SANCTUM};
@@ -479,7 +506,7 @@ def get_stylesheet() -> str:
         background-color: #361C15;
         color: {SILVER_BRIGHT};
     }}
-    QLineEdit:disabled, QDateEdit:disabled, QComboBox:disabled {{
+    QLineEdit:disabled, QDateEdit:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled {{
         background-color: {BG_SANCTUM};
         color: {SILVER_MUTED};
         border: 1px solid {SILVER_SUBTLE};
