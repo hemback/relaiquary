@@ -3,9 +3,10 @@
 
 import os
 
-from PySide6.QtCore import QSize, Qt, QUrl, Signal
+from PySide6.QtCore import QEvent, QObject, QSize, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QAbstractSpinBox,
     QComboBox,
     QDoubleSpinBox,
     QFileDialog,
@@ -50,6 +51,14 @@ PRESETS = {
     },
 }
 
+class _IgnoreWheelEventFilter(QObject):
+    """Prevents accidental mouse-wheel changes on closed dropdowns and spinboxes inside scroll areas."""
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.Type.Wheel:
+            event.ignore()
+            return True
+        return super().eventFilter(obj, event)
 
 class SettingsPage(QWidget):
     """
@@ -483,6 +492,15 @@ class SettingsPage(QWidget):
 
         layout.addWidget(regex_card)
         layout.addStretch()
+
+        # Prevent mouse-wheel scrolling over dropdowns/spinboxes from changing values accidentally
+        self._wheel_guard = _IgnoreWheelEventFilter(self)
+        for widget in (
+            content_widget.findChildren(QComboBox)
+            + content_widget.findChildren(QAbstractSpinBox)
+        ):
+            widget.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+            widget.installEventFilter(self._wheel_guard)
 
         scroll_area.setWidget(content_widget)
         page_layout.addWidget(scroll_area, stretch=1)
