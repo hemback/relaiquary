@@ -44,11 +44,11 @@ Relaiquary uses [Pixi](https://pixi.sh) to manage dependencies and build `llama-
 
 - **Linux (`linux-64`):**
   - Default (`pixi run start`): NVIDIA GPU with proprietary drivers supporting CUDA 12.4+.
-  - CPU / Remote Server (`pixi run -e cpu start`): No GPU or CUDA toolkit required.
+  - CPU-only (`pixi run -e cpu start`): No NVIDIA GPU or CUDA toolkit required.
 - **Windows (`win-64`):**
   - [Visual Studio C++ Build Tools](https://visualstudio.microsoft.com/visual-cpp-build-tools/) ("Desktop development with C++").
   - Default (`pixi run start`): NVIDIA GPU with up-to-date drivers (CUDA 12.4+).
-  - CPU / Remote Server (`pixi run -e cpu start`): No CUDA toolkit required.
+  - CPU-only (`pixi run -e cpu start`): No CUDA toolkit required.
 - **macOS (`osx-arm64`):**
   - Apple Silicon Mac (M1 or newer) with Xcode Command Line Tools installed. Metal acceleration is enabled automatically on `pixi run start`.
 
@@ -76,7 +76,7 @@ cd relaiquary
 # NVIDIA GPU (Linux / Windows) or Apple Silicon Metal (macOS):
 pixi run start
 
-# CPU-only or Remote Server setups (Linux / Windows without CUDA):
+# CPU-only (Linux / Windows without CUDA):
 pixi run -e cpu start
 ```
 
