@@ -569,8 +569,9 @@ class SettingsPage(QWidget):
 
         page_layout.addWidget(footer_bar)
 
-        # Apply initial toggle visuals, models, prompt presets, and notice preference
+        # Apply initial toggle visuals, models, prompt presets, format preset, and notice preference
         self._sync_horizon_toggle_states()
+        self._sync_format_preset_combo()
         self.refresh_models()
         self.refresh_prompt_presets()
         self._sync_startup_notices_toggle()
@@ -706,6 +707,7 @@ class SettingsPage(QWidget):
         current_regexes = active_cfg.get("CLEANING_REGEXES", config.DEFAULT_CLEANING_REGEXES)
         self.regex_edit.setPlainText("\n".join(current_regexes))
 
+        self._sync_format_preset_combo()
         self.refresh_models(preferred_cfg=active_cfg)
         self.refresh_prompt_presets(
             preferred_cfg=active_cfg,
@@ -713,6 +715,28 @@ class SettingsPage(QWidget):
             auto_seed=(self._is_active_vault_selected(target_vault) and config.is_vault_ready()),
         )
         self._sync_startup_notices_toggle()
+
+    def _sync_format_preset_combo(self):
+        """Selects the matching Model Turn Format preset if the current delimiters match one."""
+        u_pre = self.user_prefix_input.text()
+        u_suf = self.user_suffix_input.text()
+        m_pre = self.model_prefix_input.text()
+
+        matched = "Custom"
+        for name, preset in PRESETS.items():
+            if (
+                u_pre == preset["user_prefix"]
+                and u_suf == preset["user_suffix"]
+                and m_pre == preset["model_prefix"]
+            ):
+                matched = name
+                break
+
+        self.preset_combo.blockSignals(True)
+        try:
+            self.preset_combo.setCurrentText(matched)
+        finally:
+            self.preset_combo.blockSignals(False)
 
     def _on_vault_dir_edited(self):
         """Refreshes preset preview read-only when the user edits the Vault path manually."""
@@ -949,11 +973,17 @@ class SettingsPage(QWidget):
             line.strip() for line in self.regex_edit.toPlainText().splitlines() if line.strip()
         ]
 
+        raw_models_dir = self.models_dir_input.text().strip()
+        default_models_dir = os.path.abspath(config.get_default_models_dir(chosen_vault))
+        models_dir_to_save = (
+            raw_models_dir
+            if raw_models_dir
+            and os.path.abspath(os.path.expanduser(raw_models_dir)) != default_models_dir
+            else ""
+        )
+
         new_config = {
-            "MODELS_DIR": (
-                self.models_dir_input.text().strip()
-                or config.get_default_models_dir(chosen_vault)
-            ),
+            "MODELS_DIR": models_dir_to_save,
             "DB_QUERY_LIMIT": self.query_limit_spin.value(),
             "EMBED_MODEL_NAME": embed_to_save,
             "CHAT_MODEL_NAME": chat_to_save,

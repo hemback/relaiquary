@@ -120,12 +120,27 @@ class StreamingMarkdownBrowser(QTextBrowser):
         return max(0, self.document().characterCount() - 1)
 
     def _ensure_anim_running(self):
+        if not self.isVisible():
+            return
         interval_ms = self._get_frame_interval_ms()
         if self._anim_timer.interval() != interval_ms:
             self._anim_timer.setInterval(interval_ms)
         if not self._anim_timer.isActive():
             self._last_tick_time = time.perf_counter()
             self._anim_timer.start()
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        self._anim_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._visible_len < len(self._target_md) or self._fade_spans:
+            self.set_markdown_immediate(
+                self._target_md,
+                preserve_scroll=not self._stick_to_bottom,
+                force_scroll_bottom=self._stick_to_bottom,
+            )
 
     def set_plain_status(self, text: str):
         """Immediately clears streaming state and displays plain placeholder/status text."""
@@ -185,7 +200,8 @@ class StreamingMarkdownBrowser(QTextBrowser):
         if len(text) < self._visible_len:
             self._visible_len = len(text)
             self._fade_spans.clear()
-            self._render_html_slice(time.perf_counter(), record_fade=False)
+            if self.isVisible():
+                self._render_html_slice(time.perf_counter(), record_fade=False)
 
         self._ensure_anim_running()
 
@@ -671,6 +687,7 @@ class WritePage(QWidget):
 
         self.editor = QTextEdit()
         self.editor.setObjectName("ManuscriptEditor")
+        self.editor.setAcceptRichText(False)
         self.editor.setPlaceholderText("Clear your mind and inscribe your thoughts here...")
         self.editor.textChanged.connect(self._update_word_count)
 
@@ -1536,6 +1553,7 @@ class ArchivePage(QWidget):
 
         self.edit_btn.clicked.connect(self._on_edit_clicked)
         self.delete_btn.clicked.connect(self._on_delete_clicked)
+        self._sync_preview_actions()
 
         preview_header.addWidget(self.edit_btn)
         preview_header.addWidget(self.delete_btn)
@@ -1696,6 +1714,18 @@ class ArchivePage(QWidget):
         for item, ordinal in zip(map_data, ordinals):
             item["recency"] = 0.5 if ordinal is None else (ordinal - lo) / span
 
+    def clear_map(self):
+        """Clears cached Psychic Map points (e.g. when switching Vaults)."""
+        self.loading_timer.stop()
+        self.current_map_data = []
+        self.last_selected_node_id = None
+        self._clear_astrolabe()
+        self.map_nebula.setData([])
+        self.constellation_lines.setData([], [])
+        self.map_glow.setData([])
+        self.map_scatter.setData([])
+        self.map_stack.setCurrentIndex(0)
+
     def render_map(self, map_data: list[dict]):
         self.loading_timer.stop()
         self.last_selected_node_id = None
@@ -1733,7 +1763,8 @@ class ArchivePage(QWidget):
         ) or 1.0
 
         self._build_astrolabe(cx, cy, max_r)
-        self.refresh_map_colors()
+        selected_filename = self.preview_data["filename"] if self.preview_data else None
+        self.refresh_map_colors(selected_filename=selected_filename)
 
         # Frame the actual starfield comfortably without zooming out to the outer rings
         pad_x = max((max_x - min_x) * 0.12, 0.35)
@@ -1901,6 +1932,12 @@ class ArchivePage(QWidget):
                 self.archive_list.setCurrentItem(item)
                 self.preview_data = entry_data
                 break
+        self._sync_preview_actions()
+
+    def _sync_preview_actions(self):
+        has_selection = self.preview_data is not None
+        self.edit_btn.setEnabled(has_selection)
+        self.delete_btn.setEnabled(has_selection)
 
     def clear_selection(self):
         """Clears the active selection across the Vault list, preview pane, and Psychic Map."""
@@ -1911,6 +1948,7 @@ class ArchivePage(QWidget):
         self.archive_list.setCurrentItem(None)
         self.preview_text.clear()
         self.preview_title_lbl.setText("Relic Inspection")
+        self._sync_preview_actions()
         self.refresh_map_colors()
 
     def _on_map_scene_clicked(self, event):
@@ -1944,6 +1982,7 @@ class ArchivePage(QWidget):
         self.last_selected_node_id = None
         self.preview_title_lbl.setText("Relic Inspection")
         self.entry_count_lbl.setText(f"{len(entries)} relics")
+        self._sync_preview_actions()
 
         # Assign chronological same-day numbers purely from metadata
         # (entries arrive newest-first, so walk in reverse to number oldest -> newest)
@@ -1991,6 +2030,7 @@ class ArchivePage(QWidget):
         self.last_selected_node_id = None
         header_label = self._format_node_label(self.preview_data)
         self.preview_title_lbl.setText(header_label)
+        self._sync_preview_actions()
         self.refresh_map_colors(selected_filename=clicked_filename)
         self.entry_selected.emit(self.preview_data)
 

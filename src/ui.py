@@ -75,6 +75,7 @@ class RelaiquaryApp(QMainWindow):
             "monthly": "",
         }
         self.map_needs_update = True
+        self._map_rerun_requested = False
         self._startup_notices_pending = True
         self._deferred_ai_errors: list[str] = []
 
@@ -278,6 +279,18 @@ class RelaiquaryApp(QMainWindow):
         """Updates the Divination view to display only the enabled horizons."""
         self.page_insights.set_enabled_horizons(config.get_enabled_insight_scopes())
 
+    def _is_ai_online(self) -> bool:
+        return bool(self.ai_thread and self.ai_thread.isRunning())
+
+    def _trigger_map_refresh(self):
+        """Starts the background UMAP projection, queuing a rerun if one is already active."""
+        self.page_archive.start_map_loading()
+        if self.map_thread.isRunning():
+            self._map_rerun_requested = True
+        else:
+            self._map_rerun_requested = False
+            self.map_thread.start()
+
     def _ensure_vault_ready_or_prompt(self):
         """
         Ensures the configured Vault is unlocked/mounted before touching disk.
@@ -441,11 +454,12 @@ class RelaiquaryApp(QMainWindow):
             self.page_write.refresh_date_if_pristine()
             self.page_write.editor.setFocus()
         elif index == self.PAGE_ARCHIVE:
-            # Only recalculate the 2D UMAP projection if the vault has changed
-            if self.map_needs_update:
+            if self._is_ai_online() and self.ai_thread.has_pending_embeddings():
+                # Wait for in-flight embeddings to finish so UMAP maps up-to-date vectors
+                self.map_needs_update = True
                 self.page_archive.start_map_loading()
-                if not self.map_thread.isRunning():
-                    self.map_thread.start()
+            elif self.map_needs_update:
+                self._trigger_map_refresh()
             else:
                 self.page_archive.show_cached_map()
         elif index == self.PAGE_SETTINGS:
@@ -526,7 +540,8 @@ class RelaiquaryApp(QMainWindow):
 
         if reply == QMessageBox.StandardButton.Yes:
             try:
-                self.ai_thread.interrupt(wipe=True)
+                if self.ai_thread:
+                    self.ai_thread.interrupt(wipe=True)
                 self.controller.delete_entry(filename)
 
                 if self.current_file_path == filename:
@@ -536,27 +551,36 @@ class RelaiquaryApp(QMainWindow):
                 self.map_needs_update = True
                 self.refresh_archive()
 
+                if self.stack.currentIndex() == self.PAGE_ARCHIVE:
+                    self._trigger_map_refresh()
+
                 # Clear UI insight displays and regenerate enabled horizons for the remaining vault
                 for scope in ["entry", "weekly", "monthly"]:
                     self.current_insights[scope] = ""
                     self.page_insights.set_insight_plain_text(scope, "")
-                self._queue_latest_entry_analysis()
-                self.trigger_periodic_analyses()
+                if self._is_ai_online():
+                    self._queue_latest_entry_analysis()
+                    self.trigger_periodic_analyses()
             except Exception as e:
                 QMessageBox.critical(self, "Error", f"Failed to delete: {e}")
 
     def save_entry(self, raw_title: str, tags: str, content: str, described_date: str):
-        # 1. Kill current background generations and wipe pending queue
-        self.ai_thread.interrupt(wipe=True)
+        ai_online = self._is_ai_online()
+
+        # 1. Kill current background generations and wipe pending insight queue
+        if self.ai_thread:
+            self.ai_thread.interrupt(wipe=True)
 
         # 2. Clear insight boxes for fresh generation
         for scope in ["entry", "weekly", "monthly"]:
             self.current_insights[scope] = ""
             if scope == "entry" and config.is_insight_enabled("entry"):
-                self.page_insights.set_insight_plain_text(
-                    scope,
-                    "Forging vector embeddings and distilling entry divination...",
+                status_msg = (
+                    "Forging vector embeddings and distilling entry divination..."
+                    if ai_online
+                    else "Entry saved to Vault. Configure models in Settings to generate insights."
                 )
+                self.page_insights.set_insight_plain_text(scope, status_msg)
             else:
                 self.page_insights.set_insight_plain_text(scope, "")
 
@@ -583,12 +607,21 @@ class RelaiquaryApp(QMainWindow):
             self.switch_page(self.PAGE_INSIGHTS)
 
         # 4. Re-queue enabled weekly and monthly syntheses with the updated vault
-        self.trigger_periodic_analyses()
+        if ai_online:
+            self.trigger_periodic_analyses()
 
     def rebuild_database(self):
+        if not self._is_ai_online():
+            QMessageBox.warning(
+                self,
+                "AI Engine Offline",
+                "The AI Engine is not running. Please verify your models or server in Settings before reindexing.",
+            )
+            return
+
         print("Initiating full vault rebuild...")
         self._set_engine_status("Rebuilding Vault Index...")
-        self.ai_thread.interrupt(wipe=True)
+        self.ai_thread.interrupt(wipe=True, wipe_embeds=True)
 
         for scope in ["entry", "weekly", "monthly"]:
             self.current_insights[scope] = ""
@@ -599,9 +632,12 @@ class RelaiquaryApp(QMainWindow):
         self.refresh_archive()
 
         self.map_needs_update = True
-        self.page_archive.start_map_loading()
-        if not self.map_thread.isRunning():
-            self.map_thread.start()
+        if queued_count > 0:
+            # Show loading state now; handle_embeddings_drained() triggers UMAP once indexing completes
+            self.page_archive.start_map_loading()
+        else:
+            self.page_archive.render_map([])
+            self.map_needs_update = False
 
         self._queue_latest_entry_analysis()
         self.trigger_periodic_analyses()
@@ -656,6 +692,14 @@ class RelaiquaryApp(QMainWindow):
         ('entry', 'weekly', or 'monthly') without interrupting the other scopes.
         """
         if not config.is_insight_enabled(scope):
+            return
+
+        if not self._is_ai_online():
+            QMessageBox.warning(
+                self,
+                "AI Engine Offline",
+                "The AI Engine is not running. Please verify your models or server in Settings.",
+            )
             return
 
         # 1. Cancel this specific scope if it is currently streaming or queued
@@ -718,7 +762,7 @@ class RelaiquaryApp(QMainWindow):
     # CHAT & AI SIGNAL HANDLERS
     # ==========================================
     def send_chat_message(self, user_text: str):
-        if not self.ai_thread or not self.ai_thread.isRunning():
+        if not self._is_ai_online():
             QMessageBox.warning(
                 self,
                 "AI Engine Offline",
@@ -732,7 +776,7 @@ class RelaiquaryApp(QMainWindow):
         self._set_engine_status("Consulting the Relics...")
 
         # 2. Append user query to markdown history and scroll to bottom
-        self.chat_history_md += f"**You:** {user_text}\n\n**Map:** "
+        self.chat_history_md += f"**You:** {user_text}\n\n**Relaiquary:** "
         self.page_insights.update_chat_markdown(
             self.chat_history_md, force_scroll_bottom=True
         )
@@ -748,6 +792,12 @@ class RelaiquaryApp(QMainWindow):
         # Mark map as needing an update whenever new vectors finish saving
         self.map_needs_update = True
         self._set_engine_status("Relic Indexed")
+
+    def handle_embeddings_drained(self):
+        """Refreshes the Psychic Map once all queued embeddings finish if Sanctum is active."""
+        self.map_needs_update = True
+        if self.stack.currentIndex() == self.PAGE_ARCHIVE:
+            self._trigger_map_refresh()
 
     def handle_insight_chunk(self, scope: str, chunk: str, gen_id: int):
         if not self.ai_thread or gen_id != self.ai_thread.get_scope_generation(scope):
@@ -779,8 +829,13 @@ class RelaiquaryApp(QMainWindow):
         self.page_insights.set_chat_input_enabled(True)
 
     def handle_umap_ready(self, map_data: list[dict]):
+        if self._map_rerun_requested:
+            self._map_rerun_requested = False
+            self.map_thread.start()
+            return
         self.page_archive.render_map(map_data)
-        self.map_needs_update = False
+        if not (self._is_ai_online() and self.ai_thread.has_pending_embeddings()):
+            self.map_needs_update = False
 
     def _run_startup_notices(self):
         """Displays any unseen welcome/update notice after startup without stacking AI alerts."""
@@ -812,6 +867,7 @@ class RelaiquaryApp(QMainWindow):
         self.ai_thread = AIEngine()
         self.ai_thread.status_changed.connect(self.handle_engine_status)
         self.ai_thread.vector_ready.connect(self.handle_vector_ready)
+        self.ai_thread.embeddings_drained.connect(self.handle_embeddings_drained)
         self.ai_thread.insight_chunk_ready.connect(self.handle_insight_chunk)
         self.ai_thread.insight_ready.connect(self.handle_ai_insight)
         self.ai_thread.chat_chunk_ready.connect(self.handle_chat_chunk)
@@ -850,6 +906,7 @@ class RelaiquaryApp(QMainWindow):
         if self.ai_thread and self.ai_thread.isRunning():
             self.ai_thread.stop()
         if self.map_thread and self.map_thread.isRunning():
+            self._map_rerun_requested = False
             self.map_thread.wait()
 
         # Preserve UI layout for the active Vault, or load target Vault's saved layout if present
@@ -870,6 +927,9 @@ class RelaiquaryApp(QMainWindow):
         if is_vault_switch:
             self.current_file_path = None
             self._stashed_new_draft = None
+            self.chat_history_md = ""
+            self.page_insights.chat_display.set_plain_status("")
+            self.page_archive.clear_map()
             self.page_write.prep_new_entry()
             self._apply_ui_layout_from_config(apply_window_geometry=False)
 
@@ -913,6 +973,7 @@ class RelaiquaryApp(QMainWindow):
         if self.ai_thread and self.ai_thread.isRunning():
             self.ai_thread.stop()
         if self.map_thread and self.map_thread.isRunning():
+            self._map_rerun_requested = False
             self.map_thread.wait()
 
         self.page_console.detach()
