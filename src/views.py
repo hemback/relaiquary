@@ -584,6 +584,7 @@ class WritePage(QWidget):
         super().__init__(parent)
         self._is_editing: bool = False
         self._edit_baseline: dict | None = None
+        self._edit_has_stashed_draft: bool = False
         self._date_user_modified: bool = False
         self._build_ui()
 
@@ -705,7 +706,11 @@ class WritePage(QWidget):
         root_layout.addWidget(body_widget, stretch=1)
 
     def _on_date_user_changed(self, _new_date: QDate):
-        if not self._is_editing:
+        if self._is_editing:
+            date_str = self.date_picker.date().toString("yyyy-MM-dd")
+            draft_note = "  (new draft preserved)" if self._edit_has_stashed_draft else ""
+            self.mode_status_label.setText(f"Editing Relic  •  {date_str}{draft_note}")
+        else:
             self._date_user_modified = (self.date_picker.date() != QDate.currentDate())
             self._update_draft_controls()
 
@@ -757,7 +762,8 @@ class WritePage(QWidget):
         if not self._is_editing or self._edit_baseline is None:
             return False
         return (
-            self.title_input.text() != self._edit_baseline["title"]
+            self.date_picker.date().toString("yyyy-MM-dd") != self._edit_baseline["date"]
+            or self.title_input.text() != self._edit_baseline["title"]
             or self.tags_input.text() != self._edit_baseline["tags"]
             or self.editor.toPlainText() != self._edit_baseline["content"]
         )
@@ -773,9 +779,10 @@ class WritePage(QWidget):
         }
 
     def restore_draft_state(self, state: dict):
-        """Restores a previously stashed new-entry draft and unlocks the date picker."""
+        """Restores a previously stashed new-entry draft."""
         self._is_editing = False
         self._edit_baseline = None
+        self._edit_has_stashed_draft = False
 
         saved_date = state.get("date")
         if isinstance(saved_date, QDate) and saved_date.isValid():
@@ -801,9 +808,10 @@ class WritePage(QWidget):
             self.date_picker.setDate(QDate.currentDate())
 
     def prep_new_entry(self):
-        """Resets inputs and unlocks the date picker for a brand new journal entry."""
+        """Resets inputs for a brand new journal entry."""
         self._is_editing = False
         self._edit_baseline = None
+        self._edit_has_stashed_draft = False
         self._date_user_modified = False
         self.date_picker.setDate(QDate.currentDate())
         self.date_picker.setEnabled(True)
@@ -819,39 +827,40 @@ class WritePage(QWidget):
 
     def load_entry_for_edit(
         self,
-        filename: str,
+        entry_date: str,
         title: str,
         tags: str,
         content: str,
         has_stashed_draft: bool = False,
     ):
         """
-        Populates the editor with an existing entry's data, displays the date
-        from its filename, and locks the date picker so it cannot be changed.
+        Populates the editor with an existing entry's metadata and prose,
+        keeping the Relic Date unlocked so it can be corrected if needed.
         """
         self._is_editing = True
+        self._edit_has_stashed_draft = has_stashed_draft
         self._date_user_modified = False
         self.editor.setPlainText(content)
         self.title_input.setText(title)
         self.tags_input.setText(tags)
 
-        # Read the entry's described date strictly from its filename
-        date_part, _, _, _ = storage.parse_filename(filename)
-        if date_part:
-            saved_date = QDate.fromString(date_part, "yyyy-MM-dd")
-            if saved_date.isValid():
-                self.date_picker.setDate(saved_date)
+        saved_date = QDate.fromString(entry_date or "", "yyyy-MM-dd")
+        if saved_date.isValid():
+            self.date_picker.setDate(saved_date)
+        else:
+            self.date_picker.setDate(QDate.currentDate())
 
-        # Lock the date picker so the entry's date cannot be modified on edit
-        self.date_picker.setEnabled(False)
+        self.date_picker.setEnabled(True)
+        active_date_str = self.date_picker.date().toString("yyyy-MM-dd")
         self._edit_baseline = {
+            "date": active_date_str,
             "title": self.title_input.text(),
             "tags": self.tags_input.text(),
             "content": self.editor.toPlainText(),
         }
 
         draft_note = "  (new draft preserved)" if has_stashed_draft else ""
-        self.mode_status_label.setText(f"Editing Relic  •  {date_part or filename}{draft_note}")
+        self.mode_status_label.setText(f"Editing Relic  •  {active_date_str}{draft_note}")
         self.save_btn.setText("Update Inscription")
         self.cancel_edit_btn.setText(
             "Cancel && Return to Draft" if has_stashed_draft else "Cancel Edit"
@@ -1332,10 +1341,8 @@ class ArchivePage(QWidget):
         """Formats a readable date + title label for map tooltips and segment headers."""
         if not data:
             return ""
-        date_str = data.get("date_created", "")
-        if not date_str and data.get("filename"):
-            date_str, _, _, _ = storage.parse_filename(data["filename"])
-        title = data.get("title", "")
+        date_str = data.get("entry_date", "")
+        title = (data.get("title") or "").strip()
         if date_str and title:
             return f"{date_str} | {title}"
         return title or date_str or "Untitled"
@@ -1669,9 +1676,7 @@ class ArchivePage(QWidget):
         """Normalizes entry dates to [0.0, 1.0] so newer memories shine slightly brighter."""
         ordinals = []
         for item in map_data:
-            date_str = item.get("date_created", "")
-            if not date_str and item.get("filename"):
-                date_str, _, _, _ = storage.parse_filename(item["filename"])
+            date_str = item.get("entry_date", "")
             ordinal = None
             if date_str:
                 try:
@@ -1940,8 +1945,19 @@ class ArchivePage(QWidget):
         self.preview_title_lbl.setText("Relic Inspection")
         self.entry_count_lbl.setText(f"{len(entries)} relics")
 
-        for entry in entries:
-            display_text = storage.format_archive_label(entry)
+        # Assign chronological same-day numbers purely from metadata
+        # (entries arrive newest-first, so walk in reverse to number oldest -> newest)
+        key_counts: dict[tuple[str, str], int] = {}
+        entry_indices: list[int] = [1] * len(entries)
+        for rev_idx in range(len(entries) - 1, -1, -1):
+            entry = entries[rev_idx]
+            key = (entry.get("entry_date", ""), (entry.get("title") or "").strip().lower())
+            count = key_counts.get(key, 0) + 1
+            key_counts[key] = count
+            entry_indices[rev_idx] = count
+
+        for entry, same_day_index in zip(entries, entry_indices):
+            display_text = storage.format_archive_label(entry, same_day_index=same_day_index)
             item = QListWidgetItem(display_text)
             item.setData(Qt.ItemDataRole.UserRole, entry)
             self.archive_list.addItem(item)

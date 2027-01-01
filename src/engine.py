@@ -376,7 +376,7 @@ class AIEngine(QThread):
 
             context_block = ""
             for result in results:
-                date_str = result.get("date_created") or "Unknown Date"
+                date_str = result.get("entry_date") or "Unknown Date"
                 title_str = result.get("title") or "Untitled"
                 context_block += (
                     f"--- Date: {date_str} | Title: {title_str} ---\n"
@@ -446,7 +446,7 @@ class MapEngine(QThread):
                         "x": float(projection[i, 0]),
                         "y": float(projection[i, 1]),
                         "title": item["title"],
-                        "date_created": item.get("date_created", ""),
+                        "entry_date": item.get("entry_date", ""),
                         "filename": item["filename"],
                         "chunk_text": item["chunk_text"],
                     }

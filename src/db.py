@@ -43,10 +43,11 @@ def init_db():
         cursor.execute('''
             CREATE TABLE IF NOT EXISTS entries (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                title TEXT,
-                date_created TEXT,
-                filename TEXT UNIQUE,
-                tags TEXT
+                title TEXT NOT NULL DEFAULT '',
+                entry_date TEXT NOT NULL,
+                created_at TEXT NOT NULL DEFAULT '',
+                filename TEXT UNIQUE NOT NULL,
+                tags TEXT NOT NULL DEFAULT '#journal'
             )
         ''')
 
@@ -77,14 +78,20 @@ def init_db():
         ''')
 
 
-def save_metadata(title: str, date_created: str, filename: str, tags: str) -> int:
+def save_metadata(
+    title: str,
+    entry_date: str,
+    created_at: str,
+    filename: str,
+    tags: str,
+) -> int:
     """Inserts a new entry's metadata and returns its database ID."""
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute('''
-            INSERT INTO entries (title, date_created, filename, tags)
-            VALUES (?, ?, ?, ?)
-        ''', (title, date_created, filename, tags))
+            INSERT INTO entries (title, entry_date, created_at, filename, tags)
+            VALUES (?, ?, ?, ?, ?)
+        ''', (title, entry_date, created_at, filename, tags))
         return cursor.lastrowid
 
 
@@ -95,7 +102,7 @@ def save_chunks(entry_id: int, chunks_list: list[tuple[str, list[float]]]):
 
         # 1. Wipe old vectors and chunks for this entry in one sweep
         cursor.execute('''
-            DELETE FROM vec_entries 
+            DELETE FROM vec_entries
             WHERE chunk_id IN (SELECT id FROM chunks WHERE entry_id = ?)
         ''', (entry_id,))
         cursor.execute('DELETE FROM chunks WHERE entry_id = ?', (entry_id,))
@@ -120,9 +127,9 @@ def search_similar_chunks(query_vector: list[float], limit: int = 3) -> list[dic
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute('''
-            SELECT 
-                entries.title, 
-                entries.date_created,
+            SELECT
+                entries.title,
+                entries.entry_date,
                 entries.filename,
                 chunks.text as chunk_text,
                 vec_entries.distance
@@ -136,27 +143,28 @@ def search_similar_chunks(query_vector: list[float], limit: int = 3) -> list[dic
 
 
 def get_all_entries() -> list[dict]:
-    """Retrieves all entry metadata sorted newest-first by filename."""
+    """Retrieves all entry metadata sorted newest-first by entry_date and created_at."""
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute('''
-            SELECT id, title, date_created, filename, tags 
-            FROM entries 
-            ORDER BY filename DESC
+            SELECT id, title, entry_date, created_at, filename, tags
+            FROM entries
+            ORDER BY entry_date DESC, created_at DESC, id DESC
         ''')
         return [dict(row) for row in cursor.fetchall()]
 
 
 def get_entries_in_window(days: int) -> list[dict]:
-    """Retrieves all entries logged within the past N days, sorted chronologically."""
+    """Retrieves all entries whose entry_date falls within the past N days, sorted chronologically."""
     cutoff = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute('''
-            SELECT id, title, date_created, filename, tags 
-            FROM entries 
-            WHERE date_created >= ? 
-            ORDER BY filename ASC
+            SELECT id, title, entry_date, created_at, filename, tags
+            FROM entries
+            WHERE entry_date >= ?
+              AND entry_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]'
+            ORDER BY entry_date ASC, created_at ASC, id ASC
         ''', (cutoff,))
         return [dict(row) for row in cursor.fetchall()]
 
@@ -175,9 +183,9 @@ def get_all_vectors_and_metadata() -> list[dict]:
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute('''
-            SELECT 
-                entries.title, 
-                entries.date_created,
+            SELECT
+                entries.title,
+                entries.entry_date,
                 entries.filename,
                 chunks.text as chunk_text,
                 vec_entries.embedding
@@ -192,7 +200,7 @@ def get_all_vectors_and_metadata() -> list[dict]:
             vector = struct.unpack(f"{EMBEDDING_DIMENSIONS}f", row["embedding"])
             results.append({
                 "title": row["title"],
-                "date_created": row["date_created"],
+                "entry_date": row["entry_date"],
                 "filename": row["filename"],
                 "chunk_text": row["chunk_text"],
                 "vector": vector
@@ -200,15 +208,21 @@ def get_all_vectors_and_metadata() -> list[dict]:
         return results
 
 
-def update_metadata(old_filename: str, new_filename: str, new_title: str, new_tags: str):
-    """Updates an existing entry's title, tags, and filename without altering date_created."""
+def update_metadata(
+    old_filename: str,
+    new_filename: str,
+    new_title: str,
+    new_entry_date: str,
+    new_tags: str,
+):
+    """Updates an existing entry's title, subject date, tags, and filename without altering created_at."""
     with get_db_connection() as conn:
         cursor = conn.cursor()
         cursor.execute('''
-            UPDATE entries 
-            SET title = ?, tags = ?, filename = ? 
+            UPDATE entries
+            SET title = ?, entry_date = ?, tags = ?, filename = ?
             WHERE filename = ?
-        ''', (new_title, new_tags, new_filename, old_filename))
+        ''', (new_title, new_entry_date, new_tags, new_filename, old_filename))
 
 
 def delete_entry(filename: str):
@@ -221,7 +235,7 @@ def delete_entry(filename: str):
         if row:
             entry_id = row["id"]
             cursor.execute('''
-                DELETE FROM vec_entries 
+                DELETE FROM vec_entries
                 WHERE chunk_id IN (SELECT id FROM chunks WHERE entry_id = ?)
             ''', (entry_id,))
             cursor.execute('DELETE FROM chunks WHERE entry_id = ?', (entry_id,))

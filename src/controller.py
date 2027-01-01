@@ -44,16 +44,16 @@ class AppController:
         raw_title: str,
         tags: str,
         content: str,
-        described_date: str = None
+        described_date: str = None,
     ) -> tuple[str, bool]:
         """
         Saves a new or existing entry to disk atomically.
-        - Frontmatter metadata (`created`, `edits`) strictly uses the real system clock (`datetime.now()`).
-        - `described_date` ('YYYY-MM-DD') is used ONLY when naming a brand new entry.
-        - Editing an existing entry locks its original filename date.
+        - Frontmatter `date` stores the subject date ('YYYY-MM-DD') the entry relates to.
+        - Frontmatter `created` and `edits` strictly use the real system clock (`datetime.now()`).
+        - Editing an existing entry preserves `created`, appends to `edits`, and updates `date`
+          (atomically renaming the file on disk only if the subject date or sanitized title changed).
         Returns (filename, is_update).
         """
-        # True wall-clock timestamp for internal markdown metadata
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         title = raw_title.strip()
         final_tags = tags.strip() if tags.strip() else "#journal"
@@ -61,52 +61,75 @@ class AppController:
         # Wipe cached insights since the vault content has changed
         self.invalidate_insights()
 
-        # UPDATING AN EXISTING ENTRY (Date is locked to current_filename)
-        if current_filename and db.get_entry_by_filename(current_filename):
+        # UPDATING AN EXISTING ENTRY
+        existing_entry = db.get_entry_by_filename(current_filename) if current_filename else None
+        if existing_entry:
             meta, _ = storage.read_markdown_with_metadata(current_filename)
 
-            # Ensure 'created' exists using real clock fallback if editing an older file without frontmatter
-            if not meta.get("created"):
-                meta["created"] = now_str
-
-            # Append true wall-clock edit timestamp
-            edits = meta.get("edits", [])
-            if not isinstance(edits, list):
-                edits = [edits]
-            edits.append(now_str)
-            meta["title"] = title
-            meta["edits"] = edits
-            meta["tags"] = final_tags
-
-            # Extract the locked date from the existing filename
-            locked_date, parsed_old_title, _, legacy_time = storage.parse_filename(current_filename)
-            same_sanitized_title = (
-                storage.sanitize_title(title) == storage.sanitize_title(parsed_old_title)
+            entry_date_str = (
+                storage.normalize_iso_date(described_date)
+                or storage.normalize_iso_date(meta.get("date"))
+                or storage.normalize_iso_date(existing_entry.get("entry_date"))
+                or datetime.now().strftime("%Y-%m-%d")
+            )
+            created_str = (
+                (meta.get("created") or "").strip()
+                or (existing_entry.get("created_at") or "").strip()
+                or now_str
             )
 
-            if not locked_date or (same_sanitized_title and not legacy_time):
-                # Keep the exact same filename if the sanitized title didn't change
-                new_filename = current_filename
-            else:
-                # Resolve a clean unique filename for the locked date and updated title
-                new_filename = storage.get_unique_filename(
-                    date_str=locked_date,
-                    title=title,
-                    current_filename=current_filename
-                )
+            edits = meta.get("edits", [])
+            if isinstance(edits, str):
+                edits = [edits] if edits.strip() else []
+            elif not isinstance(edits, list):
+                edits = []
+            edits.append(now_str)
 
-            full_content = storage.inject_frontmatter(content, meta)
+            updated_meta = {
+                "date": entry_date_str,
+                "title": title,
+                "created": created_str,
+                "edits": edits,
+                "tags": final_tags,
+            }
+            # Preserve any extra custom frontmatter fields if present
+            for key, value in meta.items():
+                if key not in updated_meta:
+                    updated_meta[key] = value
+
+            # Rename the file on disk only when the entry's subject date or sanitized title changed
+            date_changed = (entry_date_str != existing_entry.get("entry_date"))
+            title_changed = (
+                storage.sanitize_title(title)
+                != storage.sanitize_title(existing_entry.get("title", ""))
+            )
+
+            if date_changed or title_changed:
+                new_filename = storage.get_unique_filename(
+                    date_str=entry_date_str,
+                    title=title,
+                    current_filename=current_filename,
+                )
+            else:
+                new_filename = current_filename
+
+            full_content = storage.inject_frontmatter(content, updated_meta)
             storage.write_markdown_atomic(
                 target_filename=new_filename,
                 content=full_content,
-                old_filename=current_filename
+                old_filename=current_filename,
             )
 
-            db.update_metadata(current_filename, new_filename, title, final_tags)
+            db.update_metadata(
+                old_filename=current_filename,
+                new_filename=new_filename,
+                new_title=title,
+                new_entry_date=entry_date_str,
+                new_tags=final_tags,
+            )
 
             entry = db.get_entry_by_filename(new_filename)
             if entry:
-                # Embed clean body content; only queue single-entry divination if enabled
                 if config.is_insight_enabled("entry"):
                     self.ai_engine.queue_embedding_and_insight(entry["id"], content)
                 else:
@@ -115,22 +138,25 @@ class AppController:
             return new_filename, True
 
         # SAVING A BRAND NEW ENTRY
-        entry_date_str = described_date if described_date else datetime.now().strftime("%Y-%m-%d")
+        entry_date_str = (
+            storage.normalize_iso_date(described_date)
+            or datetime.now().strftime("%Y-%m-%d")
+        )
 
         meta = {
+            "date": entry_date_str,
             "title": title,
             "created": now_str,  # True wall-clock creation timestamp
             "edits": [],
-            "tags": final_tags
+            "tags": final_tags,
         }
 
         new_filename = storage.get_unique_filename(date_str=entry_date_str, title=title)
         full_content = storage.inject_frontmatter(content, meta)
 
         storage.write_markdown_atomic(target_filename=new_filename, content=full_content)
-        new_entry_id = db.save_metadata(title, entry_date_str, new_filename, final_tags)
+        new_entry_id = db.save_metadata(title, entry_date_str, now_str, new_filename, final_tags)
 
-        # Embed clean body content; only queue single-entry divination if enabled
         if config.is_insight_enabled("entry"):
             self.ai_engine.queue_embedding_and_insight(new_entry_id, content)
         else:
@@ -145,7 +171,7 @@ class AppController:
         self.invalidate_insights()
 
     def rebuild_vault(self) -> int:
-        """Wipes the database, re-scans disk, and queues files for AI embedding."""
+        """Wipes the database, re-scans disk metadata, and queues files for AI embedding."""
         db.init_db()
         db.clear_all_entries()
 
@@ -153,15 +179,18 @@ class AppController:
         for filename in md_files:
             meta, content = storage.read_markdown_with_metadata(filename)
             content = content or ""
-            date_str, parsed_title, _, _ = storage.parse_filename(filename)
 
-            if not date_str:
-                date_str = "Unknown Date"
+            mtime_date, mtime_ts = storage.get_file_mtime_iso(filename)
+            entry_date = (
+                storage.normalize_iso_date(meta.get("date"))
+                or storage.normalize_iso_date((meta.get("created") or "")[:10])
+                or mtime_date
+            )
+            created_at = (meta.get("created") or "").strip() or mtime_ts
+            title = (meta.get("title") or "").strip()
+            tags = (meta.get("tags") or "").strip() or "#journal"
 
-            title = meta.get("title") if "title" in meta else parsed_title
-            tags = meta.get("tags") or "#journal"
-
-            entry_id = db.save_metadata(title, date_str, filename, tags)
+            entry_id = db.save_metadata(title, entry_date, created_at, filename, tags)
             self.ai_engine.queue_embedding(entry_id, content)
 
         return len(md_files)
@@ -193,7 +222,7 @@ class AppController:
             content = self.read_entry(entry["filename"]) or ""
             title_display = entry["title"] or "Untitled"
             compiled.append(
-                f"\n--- Date: {entry['date_created']} | Title: {title_display} ---\n{content}\n"
+                f"\n--- Date: {entry['entry_date']} | Title: {title_display} ---\n{content}\n"
             )
         return "".join(compiled)
 

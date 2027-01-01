@@ -486,7 +486,7 @@ class RelaiquaryApp(QMainWindow):
 
         self.current_file_path = filename
         self.page_write.load_entry_for_edit(
-            filename=filename,
+            entry_date=entry_data.get("entry_date", ""),
             title=entry_data["title"],
             tags=entry_data["tags"],
             content=content,
