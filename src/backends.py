@@ -36,12 +36,12 @@ class EmbeddingModel:
         if not model_name:
             raise FileNotFoundError(
                 "No embedding model is selected.\n\n"
-                "Place a compatible .gguf embedding model in your Models folder and select it in Sanctum Forge."
+                "Place a compatible .gguf embedding model in your Models folder and select it in Settings."
             )
         if not os.path.isfile(model_path):
             raise FileNotFoundError(
                 f"Embedding model not found at:\n{model_path}\n\n"
-                "Place a compatible .gguf embedding model in your Models folder and select it in Sanctum Forge."
+                "Place a compatible .gguf embedding model in your Models folder and select it in Settings."
             )
 
         print(f"AI Engine: Pushing {model_name} to VRAM...")

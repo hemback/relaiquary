@@ -28,8 +28,14 @@ def ensure_desktop_integration():
     desktop_dir.mkdir(parents=True, exist_ok=True)
     desktop_file = desktop_dir / "relaiquary.desktop"
 
+    pixi_env = os.environ.get("PIXI_ENVIRONMENT_NAME", "").strip()
+    run_cmd = (
+        f"pixi run -e {pixi_env} start"
+        if pixi_env and pixi_env != "default" and pixi_env.replace("-", "_").isidentifier()
+        else "pixi run start"
+    )
     # Login shell ensures ~/.pixi/bin is resolved when launched outside an interactive terminal
-    exec_cmd = f"bash -lc 'cd \"{config.PROJECT_ROOT}\" && pixi run start'"
+    exec_cmd = f"bash -lc 'cd \"{config.PROJECT_ROOT}\" && {run_cmd}'"
 
     desktop_content = f"""[Desktop Entry]
 Name=Relaiquary
