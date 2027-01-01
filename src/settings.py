@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
 
 import config
 import icons
+import notices
 import prompts
 import theme
 
@@ -491,6 +492,46 @@ class SettingsPage(QWidget):
         regex_layout.addLayout(regex_btn_layout)
 
         layout.addWidget(regex_card)
+
+        # ==========================================
+        # CARD 7: STARTUP & UPDATE NOTICES
+        # ==========================================
+        notices_card, notices_layout = self._create_section_card(
+            "VII. Startup & Update Notices",
+            "Control first-launch and post-update release note popups on this machine (saved automatically without restarting the AI Engine).",
+        )
+        notices_form = QFormLayout()
+        notices_form.setVerticalSpacing(12)
+        notices_form.setHorizontalSpacing(20)
+
+        notices_row_widget = QWidget()
+        notices_row = QHBoxLayout(notices_row_widget)
+        notices_row.setContentsMargins(0, 0, 0, 0)
+        notices_row.setSpacing(10)
+
+        self.startup_notices_btn = QPushButton()
+        self.startup_notices_btn.setObjectName("HorizonToggle")
+        self.startup_notices_btn.setCheckable(True)
+        self.startup_notices_btn.setIconSize(QSize(14, 14))
+        self.startup_notices_btn.setFixedWidth(112)
+        self.startup_notices_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.startup_notices_btn.toggled.connect(self._on_startup_notices_toggled)
+
+        self.view_notices_btn = QPushButton("  View Notices")
+        self.view_notices_btn.setObjectName("RelicToolButton")
+        self.view_notices_btn.setIcon(icons.get_icon("scroll", theme.BRONZE_BRIGHT, 14))
+        self.view_notices_btn.setIconSize(QSize(14, 14))
+        self.view_notices_btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.view_notices_btn.clicked.connect(self._open_notices_viewer)
+
+        notices_row.addWidget(self.startup_notices_btn)
+        notices_row.addWidget(self.view_notices_btn)
+        notices_row.addStretch()
+
+        notices_form.addRow("Startup && Update Popups:", notices_row_widget)
+        notices_layout.addLayout(notices_form)
+        layout.addWidget(notices_card)
+
         layout.addStretch()
 
         # Prevent mouse-wheel scrolling over dropdowns/spinboxes from changing values accidentally
@@ -528,10 +569,11 @@ class SettingsPage(QWidget):
 
         page_layout.addWidget(footer_bar)
 
-        # Apply initial toggle visuals, models, and prompt presets
+        # Apply initial toggle visuals, models, prompt presets, and notice preference
         self._sync_horizon_toggle_states()
         self.refresh_models()
         self.refresh_prompt_presets()
+        self._sync_startup_notices_toggle()
 
     def _apply_horizon_toggle_visuals(self, btn: QPushButton, spin: QSpinBox):
         """Updates toggle button visuals, paired spinbox state, and live KV cache summary."""
@@ -552,6 +594,34 @@ class SettingsPage(QWidget):
     def _sync_horizon_toggle_states(self):
         for btn, spin in self._horizon_toggle_pairs:
             self._apply_horizon_toggle_visuals(btn, spin)
+
+    def _apply_startup_notices_visuals(self, enabled: bool):
+        self.startup_notices_btn.setProperty("active", "true" if enabled else "false")
+        if enabled:
+            self.startup_notices_btn.setText("  Enabled")
+            self.startup_notices_btn.setIcon(icons.get_icon("check", theme.GOLD_BRIGHT, 14))
+        else:
+            self.startup_notices_btn.setText("  Muted")
+            self.startup_notices_btn.setIcon(icons.get_icon("close", theme.SILVER_MUTED, 14))
+        self.startup_notices_btn.style().unpolish(self.startup_notices_btn)
+        self.startup_notices_btn.style().polish(self.startup_notices_btn)
+
+    def _sync_startup_notices_toggle(self):
+        enabled = not notices.is_notices_muted()
+        self.startup_notices_btn.blockSignals(True)
+        try:
+            self.startup_notices_btn.setChecked(enabled)
+            self._apply_startup_notices_visuals(enabled)
+        finally:
+            self.startup_notices_btn.blockSignals(False)
+
+    def _on_startup_notices_toggled(self, enabled: bool):
+        notices.set_notices_muted(not enabled)
+        self._apply_startup_notices_visuals(enabled)
+
+    def _open_notices_viewer(self):
+        notices.show_all_notices_dialog(self)
+        self._sync_startup_notices_toggle()
 
     def _update_effective_context_label(self):
         """Shows the effective local KV cache window implied by the current form toggles."""
@@ -642,6 +712,7 @@ class SettingsPage(QWidget):
             vault_dir=target_vault,
             auto_seed=(self._is_active_vault_selected(target_vault) and config.is_vault_ready()),
         )
+        self._sync_startup_notices_toggle()
 
     def _on_vault_dir_edited(self):
         """Refreshes preset preview read-only when the user edits the Vault path manually."""

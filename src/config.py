@@ -10,6 +10,7 @@ from pathlib import Path
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ASSETS_DIR = os.path.join(PROJECT_ROOT, "assets")
 LOGO_PATH = os.path.join(ASSETS_DIR, "relaiquary_icon.svg")
+NOTICES_PATH = os.path.join(ASSETS_DIR, "notices.md")
 
 # Default external Vault location: ~/Documents/relaiquary
 DEFAULT_VAULT_DIR = os.path.join(Path.home(), "Documents", "relaiquary")
@@ -28,11 +29,11 @@ INSIGHT_CONTEXT_KEYS = {
 }
 
 
-def _get_bootstrap_file() -> str:
+def get_os_config_dir() -> str:
     """
-    Returns the path to a tiny OS-level pointer file that only remembers
-    which Vault directory the user pointed Relaiquary to.
-    The actual config.json lives inside the Vault directory next to relaiquary.db.
+    Returns the OS-level configuration directory for machine-local app state
+    (such as vault_location.json and startup notice preferences).
+    Personal vault settings remain inside <VAULT_DIR>/config.json.
     """
     home = Path.home()
     if sys.platform == "win32":
@@ -41,10 +42,11 @@ def _get_bootstrap_file() -> str:
         base = home / "Library" / "Application Support" / "Relaiquary"
     else:
         base = Path(os.environ.get("XDG_CONFIG_HOME", home / ".config")) / "relaiquary"
-    return os.path.join(base, "vault_location.json")
+    return str(base)
 
 
-BOOTSTRAP_FILE = _get_bootstrap_file()
+BOOTSTRAP_FILE = os.path.join(get_os_config_dir(), "vault_location.json")
+APP_STATE_FILE = os.path.join(get_os_config_dir(), "app_state.json")
 
 
 def get_vault_dir() -> str:

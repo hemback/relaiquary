@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 import config
 import db
 import icons
+import notices
 import prompts
 import theme
 from console import ConsolePage
@@ -74,6 +75,8 @@ class RelaiquaryApp(QMainWindow):
             "monthly": "",
         }
         self.map_needs_update = True
+        self._startup_notices_pending = True
+        self._deferred_ai_errors: list[str] = []
 
         # --- Initialize Map Engine ---
         self.map_thread = MapEngine()
@@ -142,6 +145,9 @@ class RelaiquaryApp(QMainWindow):
         self.refresh_archive()
         self.switch_page(self.PAGE_WRITE)
         self.load_or_generate_insights()
+
+        # Check for first-run welcome or post-update notices once the window is shown
+        QTimer.singleShot(0, self._run_startup_notices)
 
     def _build_sidebar(self) -> QFrame:
         """Constructs the left Reliquary navigation pillar with branding and status."""
@@ -776,10 +782,27 @@ class RelaiquaryApp(QMainWindow):
         self.page_archive.render_map(map_data)
         self.map_needs_update = False
 
+    def _run_startup_notices(self):
+        """Displays any unseen welcome/update notice after startup without stacking AI alerts."""
+        try:
+            shown = notices.show_startup_notices_if_needed(self)
+            if shown and self.stack.currentIndex() == self.PAGE_SETTINGS:
+                self.page_settings.sync_ui_from_config()
+        finally:
+            self._startup_notices_pending = False
+            if self._deferred_ai_errors:
+                pending_errors = self._deferred_ai_errors[:]
+                self._deferred_ai_errors.clear()
+                for err in pending_errors:
+                    QMessageBox.warning(self, "AI Engine Error", err)
+
     def handle_ai_error(self, error_msg: str):
         self._set_engine_status("Engine Alert", is_alert=True)
-        QMessageBox.warning(self, "AI Engine Error", error_msg)
         self.page_insights.set_chat_input_enabled(True)
+        if self._startup_notices_pending:
+            self._deferred_ai_errors.append(error_msg)
+            return
+        QMessageBox.warning(self, "AI Engine Error", error_msg)
 
     # ==========================================
     # THREAD LIFECYCLE MANAGEMENT
