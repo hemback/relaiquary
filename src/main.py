@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import os
+import shlex
 import signal
 import sys
 from pathlib import Path
@@ -19,35 +20,61 @@ from console import ConsoleManager
 from ui import RelaiquaryApp
 
 
+def configure_windows_app_id():
+    """Sets an explicit AppUserModelID so Windows displays Relaiquary's icon on the taskbar."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("hemback.relaiquary")
+    except Exception:
+        pass
+
+
 def ensure_desktop_integration():
-    """Generates the .desktop file dynamically so Wayland finds the application icon."""
+    """Generates the .desktop file dynamically so Wayland/X11 finds the application icon."""
     if not sys.platform.startswith("linux"):
         return
 
-    desktop_dir = Path.home() / ".local" / "share" / "applications"
-    desktop_dir.mkdir(parents=True, exist_ok=True)
-    desktop_file = desktop_dir / "relaiquary.desktop"
+    try:
+        desktop_dir = Path.home() / ".local" / "share" / "applications"
+        desktop_dir.mkdir(parents=True, exist_ok=True)
+        desktop_file = desktop_dir / "relaiquary.desktop"
 
-    pixi_env = os.environ.get("PIXI_ENVIRONMENT_NAME", "").strip()
-    run_cmd = (
-        f"pixi run -e {pixi_env} start"
-        if pixi_env and pixi_env != "default" and pixi_env.replace("-", "_").isidentifier()
-        else "pixi run start"
-    )
-    # Login shell ensures ~/.pixi/bin is resolved when launched outside an interactive terminal
-    exec_cmd = f"bash -lc 'cd \"{config.PROJECT_ROOT}\" && {run_cmd}'"
+        pixi_env = os.environ.get("PIXI_ENVIRONMENT_NAME", "").strip()
+        run_cmd = (
+            f"pixi run -e {pixi_env} start"
+            if pixi_env and pixi_env != "default" and pixi_env.replace("-", "_").isidentifier()
+            else "pixi run start"
+        )
+        # Login shell ensures ~/.pixi/bin is resolved when launched outside an interactive terminal
+        inner_cmd = f"cd {shlex.quote(config.PROJECT_ROOT)} && {run_cmd}"
+        desktop_arg = (
+            inner_cmd.replace("\\", "\\\\")
+            .replace('"', '\\"')
+            .replace("$", "\\$")
+            .replace("`", "\\`")
+            .replace("%", "%%")
+        )
+        exec_cmd = f'bash -lc "{desktop_arg}"'
 
-    desktop_content = f"""[Desktop Entry]
+        desktop_content = f"""[Desktop Entry]
 Name=Relaiquary
 Exec={exec_cmd}
 Icon={config.LOGO_PATH}
 Type=Application
 Terminal=false
+Categories=Utility;Office;
+StartupWMClass=relaiquary
 """
-    desktop_file.write_text(desktop_content, encoding="utf-8")
+        desktop_file.write_text(desktop_content, encoding="utf-8")
+    except OSError as e:
+        print(f"⚠️ Warning: Could not write Linux desktop entry: {e}")
 
 
 if __name__ == "__main__":
+    configure_windows_app_id()
     app = QApplication(sys.argv)
 
     console_manager = ConsoleManager()
