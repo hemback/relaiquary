@@ -4,7 +4,6 @@
 import time
 
 import numpy as np
-import umap
 from PySide6.QtCore import QMutex, QThread, QWaitCondition, Signal
 
 import config
@@ -19,6 +18,7 @@ class AIEngine(QThread):
     multi-scope psychological insights, and RAG chat responses.
     """
     vector_ready = Signal(str)
+    embeddings_drained = Signal()
     # Emits (scope, chunk, generation_id)
     insight_chunk_ready = Signal(str, str, int)
     # Emits (scope, generation_id) when finished
@@ -39,6 +39,7 @@ class AIEngine(QThread):
         self.is_running = True
 
         self.current_scope = None
+        self._embedding_in_progress = False
         self.interrupt_flag = False
         self.wipe_flag = False
 
@@ -54,6 +55,16 @@ class AIEngine(QThread):
         self.mutex.lock()
         try:
             return self.scope_generations.get(scope, 0)
+        finally:
+            self.mutex.unlock()
+
+    def has_pending_embeddings(self) -> bool:
+        """Returns True if an embedding task is currently running or queued."""
+        self.mutex.lock()
+        try:
+            return self._embedding_in_progress or any(
+                t["type"] == "embed" for t in self.queue
+            )
         finally:
             self.mutex.unlock()
 
@@ -144,6 +155,7 @@ class AIEngine(QThread):
                     self.current_scope = (
                         task.get("scope", "entry") if task["type"] == "insight" else None
                     )
+                    self._embedding_in_progress = (task["type"] == "embed")
                 finally:
                     self.mutex.unlock()
 
@@ -158,10 +170,16 @@ class AIEngine(QThread):
                 self.mutex.lock()
                 try:
                     self.current_scope = None
+                    was_embed = self._embedding_in_progress
+                    self._embedding_in_progress = False
+                    has_more_embeds = any(t["type"] == "embed" for t in self.queue)
+                    emit_drained = was_embed and not has_more_embeds and self.is_running
                     idle = (len(self.queue) == 0 and self.is_running)
                 finally:
                     self.mutex.unlock()
 
+                if emit_drained:
+                    self.embeddings_drained.emit()
                 if idle:
                     self.status_changed.emit("Sanctum Ready")
         finally:
@@ -196,6 +214,18 @@ class AIEngine(QThread):
         finally:
             self.mutex.unlock()
 
+    def remove_pending_embedding(self, entry_id: int):
+        """Removes any queued embedding tasks for a deleted entry."""
+        self.mutex.lock()
+        try:
+            self.queue = [
+                t
+                for t in self.queue
+                if not (t["type"] == "embed" and t.get("entry_id") == entry_id)
+            ]
+        finally:
+            self.mutex.unlock()
+
     def queue_periodic_insight(self, scope: str, entries_text: str):
         """Queues an insight synthesis ('entry', 'weekly', or 'monthly')."""
         self.mutex.lock()
@@ -223,8 +253,8 @@ class AIEngine(QThread):
         finally:
             self.mutex.unlock()
 
-    def interrupt(self, wipe: bool = False):
-        """Signals the current task to halt. If wipe=True, destroys all pending insights."""
+    def interrupt(self, wipe: bool = False, wipe_embeds: bool = False):
+        """Signals the current task to halt. Optionally scrubs queued insight and/or embed tasks."""
         self.mutex.lock()
         try:
             self.interrupt_flag = True
@@ -233,8 +263,10 @@ class AIEngine(QThread):
             if wipe:
                 for scope in self.scope_generations:
                     self.scope_generations[scope] += 1
-                # Scrub all pending insight tasks from the queue
                 self.queue = [t for t in self.queue if t["type"] != "insight"]
+
+            if wipe_embeds:
+                self.queue = [t for t in self.queue if t["type"] != "embed"]
         finally:
             self.mutex.unlock()
 
@@ -319,11 +351,11 @@ class AIEngine(QThread):
         self.status_changed.emit(f"Distilling {scope.capitalize()}...")
 
         scope_context_map = {
-            "entry": config.settings.get("ENTRY_MAX_CONTEXT", 4096),
+            "entry": config.settings.get("ENTRY_MAX_CONTEXT", 8192),
             "weekly": config.settings.get("WEEKLY_MAX_CONTEXT", 16384),
             "monthly": config.settings.get("MONTHLY_MAX_CONTEXT", 32768),
         }
-        max_ctx = scope_context_map.get(scope, 4096)
+        max_ctx = scope_context_map.get(scope, 8192)
         temp = config.settings.get("INSIGHT_TEMPERATURE", 0.7)
         generated_text = partial
 
@@ -355,8 +387,8 @@ class AIEngine(QThread):
                 generated_text += text_piece
                 self.insight_chunk_ready.emit(scope, text_piece, gen_id)
 
-            running, interrupted, _ = self._get_interrupt_state()
-            if running and not interrupted:
+            running, _interrupted, wiped = self._get_interrupt_state()
+            if running and not wiped:
                 self.insight_ready.emit(scope, gen_id)
                 print(f"AI Engine: {scope.capitalize()} insight complete.")
 
@@ -411,6 +443,8 @@ class MapEngine(QThread):
 
     def run(self):
         try:
+            import umap
+
             t0 = time.perf_counter()
             print("Map Engine: Calculating 2D UMAP projection...")
             data = db.get_all_vectors_and_metadata()

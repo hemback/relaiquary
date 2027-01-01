@@ -130,10 +130,11 @@ class AppController:
 
             entry = db.get_entry_by_filename(new_filename)
             if entry:
+                self.ai_engine.queue_embedding(entry["id"], content)
                 if config.is_insight_enabled("entry"):
-                    self.ai_engine.queue_embedding_and_insight(entry["id"], content)
-                else:
-                    self.ai_engine.queue_embedding(entry["id"], content)
+                    latest_text = self.get_latest_entry_text()
+                    if latest_text:
+                        self.ai_engine.queue_periodic_insight("entry", latest_text)
 
             return new_filename, True
 
@@ -166,6 +167,9 @@ class AppController:
 
     def delete_entry(self, filename: str):
         """Deletes an entry from disk and the database, and invalidates cached insights."""
+        entry = db.get_entry_by_filename(filename)
+        if entry and self.ai_engine:
+            self.ai_engine.remove_pending_embedding(entry["id"])
         storage.delete_markdown(filename)
         db.delete_entry(filename)
         self.invalidate_insights()

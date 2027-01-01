@@ -631,8 +631,10 @@ def clean_ai_text(raw_text: str) -> str:
             # Prevent invalid user regex patterns from crashing the app
             pass
 
-    # Clean up hallucinated Map thought prefixes
-    clean = re.sub(r"\*\*Map:\*\*\s*thought\s*", "**Map:** ", clean, flags=re.IGNORECASE)
+    # Clean up hallucinated Relaiquary thought prefixes
+    clean = re.sub(
+        r"\*\*Relaiquary:\*\*\s*thought\s*", "**Relaiquary:** ", clean, flags=re.IGNORECASE
+    )
 
     # Clean up excessive newlines
     clean = re.sub(r"\n{3,}", "\n\n", clean)
