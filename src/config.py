@@ -4,6 +4,7 @@
 import os
 import sys
 import json
+import threading
 from pathlib import Path
 
 # Dynamically find the root of the project (used ONLY for static repo assets like the logo)
@@ -27,6 +28,8 @@ INSIGHT_CONTEXT_KEYS = {
     "weekly": ("WEEKLY_MAX_CONTEXT", 16384),
     "monthly": ("MONTHLY_MAX_CONTEXT", 32768),
 }
+
+_CONFIG_IO_LOCK = threading.RLock()
 
 
 def get_os_config_dir() -> str:
@@ -111,6 +114,8 @@ DEFAULT_CLEANING_REGEXES = [
     r"<start_of_turn>|<end_of_turn>|<eos>",
     # Strip ChatML / Qwen control tokens
     r"<\|im_start\|>|<\|im_end\|>|<\|endoftext\|>",
+    # Strip Llama 3 control tokens
+    r"<\|begin_of_text\|>|<\|start_header_id\|>|<\|end_header_id\|>|<\|eot_id\|>|<\|end_of_text\|>",
     # Strip legacy channel tokens
     r"<\|channel.*?>|<channel\|>",
     # Strip hallucinated thought/insight prefixes
@@ -134,7 +139,7 @@ DEFAULT_UI_LAYOUT = {
 DEFAULT_CONFIG = {
     "MODELS_DIR": "",  # Empty string means default to <VAULT_DIR>/models
     "DB_QUERY_LIMIT": 10,
-    "EMBED_MODEL_NAME": "embed_model.gguf",
+    "EMBED_MODEL_NAME": "nomic-embed-text-v1.5.Q8_0.gguf",
     "CHAT_MODEL_NAME": "chat_model.gguf",
     "CHAT_TEMPERATURE": 0.6,
     "INSIGHT_TEMPERATURE": 0.7,
@@ -157,7 +162,14 @@ DEFAULT_CONFIG = {
     "USER_TURN_PREFIX": "<start_of_turn>user\n",
     "USER_TURN_SUFFIX": "<end_of_turn>",
     "MODEL_TURN_PREFIX": "<start_of_turn>model\n",
-    "STOP_TOKENS": ["<start_of_turn>", "<end_of_turn>", "<eos>", "<|im_end|>", "<|endoftext|>"],
+    "STOP_TOKENS": [
+        "<start_of_turn>",
+        "<end_of_turn>",
+        "<eos>",
+        "<|im_end|>",
+        "<|endoftext|>",
+        "<|eot_id|>",
+    ],
 
     # Output sanitization regex list
     "CLEANING_REGEXES": DEFAULT_CLEANING_REGEXES,
@@ -200,10 +212,21 @@ def load_config(vault_dir: str = None) -> dict:
     return cfg
 
 
+def _sync_live_settings(new_settings: dict):
+    """
+    Updates in-memory `settings` in place without clearing first so concurrent
+    worker-thread reads never observe an empty dict or raise KeyError.
+    """
+    settings.update(new_settings)
+    for stale_key in list(settings.keys()):
+        if stale_key not in new_settings:
+            settings.pop(stale_key, None)
+
+
 def reload_from_vault():
     """Reloads in-memory settings from the active Vault's config.json."""
-    settings.clear()
-    settings.update(load_config())
+    with _CONFIG_IO_LOCK:
+        _sync_live_settings(load_config())
 
 
 def is_vault_ready() -> bool:
@@ -236,29 +259,30 @@ def initialize_vault_directories():
 
 def save_config(new_settings: dict):
     """Atomically persists settings to <VAULT_DIR>/config.json and updates live in-memory settings."""
-    os.makedirs(get_vault_dir(), exist_ok=True)
-    cfg_file = get_config_file()
-    temp_file = cfg_file + ".tmp"
-    with open(temp_file, "w", encoding="utf-8") as f:
-        json.dump(new_settings, f, indent=4)
-    os.replace(temp_file, cfg_file)
-    settings.clear()
-    settings.update(new_settings)
+    with _CONFIG_IO_LOCK:
+        os.makedirs(get_vault_dir(), exist_ok=True)
+        cfg_file = get_config_file()
+        temp_file = cfg_file + ".tmp"
+        with open(temp_file, "w", encoding="utf-8") as f:
+            json.dump(new_settings, f, indent=4)
+        os.replace(temp_file, cfg_file)
+        _sync_live_settings(new_settings)
 
 
 def update_config(updates: dict):
     """Merges partial updates into the active Vault's config.json without clobbering other keys."""
-    merged = load_config()
-    if "UI_LAYOUT" in updates and isinstance(updates["UI_LAYOUT"], dict):
-        merged_layout = {
-            **merged.get("UI_LAYOUT", DEFAULT_UI_LAYOUT.copy()),
-            **updates["UI_LAYOUT"],
-        }
-        merged.update(updates)
-        merged["UI_LAYOUT"] = merged_layout
-    else:
-        merged.update(updates)
-    save_config(merged)
+    with _CONFIG_IO_LOCK:
+        merged = load_config()
+        if "UI_LAYOUT" in updates and isinstance(updates["UI_LAYOUT"], dict):
+            merged_layout = {
+                **merged.get("UI_LAYOUT", DEFAULT_UI_LAYOUT.copy()),
+                **updates["UI_LAYOUT"],
+            }
+            merged.update(updates)
+            merged["UI_LAYOUT"] = merged_layout
+        else:
+            merged.update(updates)
+        save_config(merged)
 
 
 def save_ui_layout(layout: dict):
@@ -314,9 +338,16 @@ def get_max_context_length(cfg: dict = None) -> int:
 def get_available_models(custom_dir: str = None) -> list[str]:
     """Scans the models directory and returns a sorted list of available .gguf files."""
     target_dir = os.path.expanduser(custom_dir) if custom_dir else get_models_dir()
-    if not os.path.exists(target_dir):
+    if not os.path.isdir(target_dir):
         return []
-    return sorted([f for f in os.listdir(target_dir) if f.endswith(".gguf")])
+    try:
+        return sorted(
+            f
+            for f in os.listdir(target_dir)
+            if f.lower().endswith(".gguf") and os.path.isfile(os.path.join(target_dir, f))
+        )
+    except OSError:
+        return []
 
 
 # Load settings into memory on import (without touching/creating folders prematurely)

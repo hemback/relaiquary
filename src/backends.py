@@ -23,6 +23,21 @@ def _emit_status(callback: StatusCallback | None, message: str):
         callback(message)
 
 
+def _find_header_split_index(prompt: str, max_header_chars: int) -> int:
+    """
+    Finds the end of the prompt's instruction block (just after the first '\\n---\\n'
+    delimiter) so context truncation removes only oldest journal entries instead of
+    slicing through the system instructions.
+    """
+    marker = "\n---\n"
+    idx = prompt.find(marker)
+    if idx != -1:
+        end = idx + len(marker)
+        if end <= max_header_chars:
+            return end
+    return min(max_header_chars, len(prompt) // 4)
+
+
 class EmbeddingModel:
     """Wraps the local llama.cpp embedding model."""
 
@@ -47,11 +62,13 @@ class EmbeddingModel:
         print(f"AI Engine: Pushing {model_name} to VRAM...")
         _emit_status(status_callback, "Loading embedding model...")
         self.n_ctx = n_ctx
+        # n_batch=n_ctx ensures encoder models (nomic-embed-text) can embed full paragraphs > 512 tokens
         self.model = Llama(
             model_path=model_path,
             embedding=True,
             n_gpu_layers=-1,
             n_ctx=n_ctx,
+            n_batch=n_ctx,
             verbose=False,
         )
 
@@ -137,9 +154,15 @@ class LocalChatBackend:
                 f"AI Engine: Prompt ({len(tokens)} tokens) exceeds task budget "
                 f"({max_prompt_tokens} max prompt tokens). Truncating oldest context..."
             )
-            header_len = min(64, max_prompt_tokens // 4)
-            tail_len = max_prompt_tokens - header_len
-            truncated_tokens = tokens[:header_len] + tokens[-tail_len:]
+            header_end_char = _find_header_split_index(prompt, max_header_chars=2400)
+            header_tokens = self.model.tokenize(prompt[:header_end_char].encode("utf-8"))
+            header_len = min(len(header_tokens), max_prompt_tokens // 3)
+            notice_tokens = self.model.tokenize(
+                b"\n...[older entries truncated to fit context budget]...\n",
+                add_bos=False,
+            )
+            tail_len = max(64, max_prompt_tokens - header_len - len(notice_tokens))
+            truncated_tokens = tokens[:header_len] + notice_tokens + tokens[-tail_len:]
             prompt = self.model.detokenize(truncated_tokens).decode("utf-8", errors="ignore")
             re_tokenized_len = len(self.model.tokenize(prompt.encode("utf-8")))
             max_tokens_to_generate = max(64, effective_ctx - re_tokenized_len)
@@ -182,6 +205,11 @@ class RemoteServerBackend:
         if not self.server_url:
             raise ValueError(
                 "Chat backend is set to 'server', but no Server URL is configured in Settings."
+            )
+        if not self.server_url.startswith(("http://", "https://")):
+            raise ValueError(
+                f"Invalid Server URL '{self.server_url}'. "
+                "Include the scheme (for example, http://127.0.0.1:8080)."
             )
         self.launch_cmd = launch_cmd.strip()
         self.ensure_server_running(status_callback=status_callback, stop_check=stop_check)
@@ -238,13 +266,12 @@ class RemoteServerBackend:
         max_prompt_chars = (max_context - min_output_tokens) * 4
 
         if len(prompt) > max_prompt_chars:
-            header_chars = min(256, max_prompt_chars // 4)
-            tail_chars = max_prompt_chars - header_chars
-            prompt = (
-                prompt[:header_chars]
-                + "\n...[oldest context truncated]...\n"
-                + prompt[-tail_chars:]
+            header_chars = _find_header_split_index(
+                prompt, max_header_chars=min(2400, max_prompt_chars // 3)
             )
+            notice = "\n...[older entries truncated to fit context budget]...\n"
+            tail_chars = max(256, max_prompt_chars - header_chars - len(notice))
+            prompt = prompt[:header_chars] + notice + prompt[-tail_chars:]
             n_predict = min_output_tokens
         else:
             estimated_prompt_tokens = len(prompt) // 4

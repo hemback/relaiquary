@@ -1,6 +1,7 @@
 # Copyright (c) 2026 Hemback (hemback.com)
 # SPDX-License-Identifier: Apache-2.0
 
+import json
 import os
 import re
 from datetime import datetime
@@ -25,9 +26,34 @@ def normalize_iso_date(value: str | None) -> str | None:
         return None
 
 
-def sanitize_title(title: str) -> str:
-    """Converts non-alphanumeric characters in a title to underscores for safe filenames."""
-    return "".join(c if c.isalnum() else "_" for c in title).strip("_")
+def sanitize_title(title: str, max_length: int = 80) -> str:
+    """Converts non-alphanumeric characters to underscores and caps length for safe filenames."""
+    cleaned = re.sub(r"_+", "_", "".join(c if c.isalnum() else "_" for c in title)).strip("_")
+    return cleaned[:max_length].rstrip("_")
+
+
+def _quote_yaml(value) -> str:
+    """Double-quotes YAML scalars when needed (e.g. '#journal' or titles with ': ')."""
+    text = str(value)
+    if text and (
+        text[0] in "#-?:,[]{}&*!|>'\"%@`"
+        or ": " in text
+        or " #" in text
+        or '"' in text
+        or "\\" in text
+    ):
+        return json.dumps(text, ensure_ascii=False)
+    return text
+
+
+def _unquote_yaml(val: str) -> str:
+    """Unquotes a YAML scalar string."""
+    if len(val) >= 2 and val[0] == '"' and val[-1] == '"':
+        try:
+            return json.loads(val)
+        except json.JSONDecodeError:
+            pass
+    return val.strip('"\'')
 
 
 def parse_frontmatter(file_content: str) -> tuple[dict, str]:
@@ -53,8 +79,7 @@ def parse_frontmatter(file_content: str) -> tuple[dict, str]:
 
         # Parse list items (e.g., timestamps under 'edits')
         if line_stripped.startswith("- ") and current_list_key:
-            item_val = line_stripped[2:].strip().strip('"\'')
-            metadata[current_list_key].append(item_val)
+            metadata[current_list_key].append(_unquote_yaml(line_stripped[2:].strip()))
             continue
 
         # Parse key-value pairs
@@ -69,7 +94,7 @@ def parse_frontmatter(file_content: str) -> tuple[dict, str]:
                 metadata[key] = []
                 current_list_key = key
             else:
-                metadata[key] = val_stripped.strip('"\'')
+                metadata[key] = _unquote_yaml(val_stripped)
                 current_list_key = None
 
     return metadata, body
@@ -87,11 +112,11 @@ def inject_frontmatter(body: str, metadata: dict) -> str:
             else:
                 lines.append(f"{key}:")
                 for item in value:
-                    lines.append(f"  - {item}")
+                    lines.append(f"  - {_quote_yaml(item)}")
         elif value == "":
             lines.append(f"{key}:")
         else:
-            lines.append(f"{key}: {value}")
+            lines.append(f"{key}: {_quote_yaml(value)}")
     lines.append("---")
     lines.append("")
 
@@ -200,7 +225,7 @@ def write_markdown_atomic(target_filename: str, content: str, old_filename: str 
 
     if old_filename and old_filename != target_filename:
         old_full_path = os.path.join(entries_dir, old_filename)
-        if os.path.exists(old_full_path):
+        if os.path.exists(old_full_path) and not os.path.samefile(old_full_path, new_full_path):
             os.remove(old_full_path)
 
 
@@ -214,6 +239,10 @@ def delete_markdown(filename: str):
 def list_markdown_files() -> list[str]:
     """Returns a sorted list of all .md files in the entries directory."""
     entries_dir = config.get_entries_dir()
-    if not os.path.exists(entries_dir):
+    if not os.path.isdir(entries_dir):
         return []
-    return sorted([f for f in os.listdir(entries_dir) if f.endswith(".md")])
+    return sorted(
+        f
+        for f in os.listdir(entries_dir)
+        if f.lower().endswith(".md") and os.path.isfile(os.path.join(entries_dir, f))
+    )
