@@ -24,3 +24,6 @@ Thank you for installing **Relaiquary**!
 3. **Plaintext & offline:** Every entry is saved as a standard Markdown file with YAML frontmatter inside your external Vault folder, with zero cloud dependencies.
 
 You can mute future update notices below or manage them anytime in **Settings**.
+<!-- notice: id=1.0.1 | title=What's New in v1.0.1 | audience=update -->
+### Quality of Life Improvements
+- **Unsaved Settings Confirmation:** Navigating away from **Settings** (or closing Relaiquary) with unapplied changes now prompts you to **Save and Continue**, **Continue without Saving**, or **Cancel** so your changes aren't lost accidentally.

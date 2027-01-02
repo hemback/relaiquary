@@ -437,7 +437,53 @@ class RelaiquaryApp(QMainWindow):
     # ==========================================
     # NAVIGATION & VIEW COORDINATION
     # ==========================================
+    def _confirm_leave_settings(self) -> bool:
+        """
+        Prompts the user if they attempt to leave Settings with unsaved changes.
+        Returns True if navigation may proceed, or False to remain on Settings.
+        """
+        if not self.page_settings.has_unsaved_changes():
+            return True
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Unsaved Settings")
+        msg.setIcon(QMessageBox.Icon.Warning)
+        msg.setText(
+            "<b>Settings have been changed but not saved.</b><br><br>"
+            "Would you like to save and apply your changes before continuing?"
+        )
+
+        save_btn = msg.addButton("Save and Continue", QMessageBox.ButtonRole.AcceptRole)
+        save_btn.setObjectName("GoldButton")
+        save_btn.setIcon(icons.get_icon("check", theme.GOLD_BRIGHT, 14))
+        discard_btn = msg.addButton(
+            "Continue without Saving", QMessageBox.ButtonRole.DestructiveRole
+        )
+        discard_btn.setIcon(icons.get_icon("close", theme.BRONZE_BRIGHT, 14))
+        cancel_btn = msg.addButton("Cancel", QMessageBox.ButtonRole.RejectRole)
+
+        msg.setDefaultButton(save_btn)
+        msg.setEscapeButton(cancel_btn)
+        msg.exec()
+
+        clicked = msg.clickedButton()
+        if clicked == save_btn:
+            chosen_vault, new_config = self.page_settings.collect_settings()
+            return self.apply_saved_settings(
+                chosen_vault, new_config, show_confirmation=False
+            )
+        if clicked == discard_btn:
+            self.page_settings.sync_ui_from_config()
+            return True
+        return False
+
     def switch_page(self, index: int):
+        if self.stack.currentIndex() == self.PAGE_SETTINGS:
+            if index == self.PAGE_SETTINGS:
+                return
+            if not self._confirm_leave_settings():
+                return
+
         self.stack.setCurrentIndex(index)
 
         # Highlight active navigation button and tint its vector icon
@@ -876,11 +922,14 @@ class RelaiquaryApp(QMainWindow):
         self.ai_thread.start()
         self.controller.ai_engine = self.ai_thread
 
-    def apply_saved_settings(self, chosen_vault: str, new_config: dict):
+    def apply_saved_settings(
+        self, chosen_vault: str, new_config: dict, show_confirmation: bool = True
+    ) -> bool:
         """
         Safely stops the running AI Engine BEFORE switching the active Vault or saving config,
         preserving saved UI layout state, updating enabled horizons, and refreshing cached
         insights if the active prompt preset changed.
+        Returns True if settings were saved and applied, or False if cancelled.
         """
         old_vault = os.path.abspath(config.get_vault_dir())
         target_vault = os.path.abspath(os.path.expanduser(chosen_vault))
@@ -900,7 +949,7 @@ class RelaiquaryApp(QMainWindow):
                 QMessageBox.StandardButton.No,
             )
             if reply != QMessageBox.StandardButton.Yes:
-                return
+                return False
 
         self._set_engine_status("Applying configuration...")
         if self.ai_thread and self.ai_thread.isRunning():
@@ -945,14 +994,33 @@ class RelaiquaryApp(QMainWindow):
         self.refresh_archive()
         self._start_new_ai_engine()
         self.load_or_generate_insights()
+        self.page_settings.sync_ui_from_config()
 
-        QMessageBox.information(
-            self,
-            "Settings Saved",
-            f"Settings saved to:\n{config.get_config_file()}\n\nThe Vault and AI Engine have been updated.",
-        )
+        if show_confirmation:
+            QMessageBox.information(
+                self,
+                "Settings Saved",
+                f"Settings saved to:\n{config.get_config_file()}\n\nThe Vault and AI Engine have been updated.",
+            )
+        return True
 
     def closeEvent(self, event):
+        if (
+            self.stack.currentIndex() == self.PAGE_SETTINGS
+            and self.page_settings.has_unsaved_changes()
+        ):
+            reply = QMessageBox.question(
+                self,
+                "Unsaved Settings",
+                "Settings have been changed but not saved.\n\n"
+                "Quit Relaiquary without saving?",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if reply != QMessageBox.StandardButton.Yes:
+                event.ignore()
+                return
+
         if self._has_any_unsaved_work():
             reply = QMessageBox.question(
                 self,

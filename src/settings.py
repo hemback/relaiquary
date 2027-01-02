@@ -74,6 +74,7 @@ class SettingsPage(QWidget):
         super().__init__(parent)
         self._models_found = False
         self._loaded_presets: dict[str, dict] = {}
+        self._saved_snapshot: tuple[str, dict] | None = None
         self._build_ui()
 
     def _create_context_spinbox(self, default_value: int) -> QSpinBox:
@@ -575,6 +576,7 @@ class SettingsPage(QWidget):
         self.refresh_models()
         self.refresh_prompt_presets()
         self._sync_startup_notices_toggle()
+        self._saved_snapshot = self._build_snapshot()
 
     def _apply_horizon_toggle_visuals(self, btn: QPushButton, spin: QSpinBox):
         """Updates toggle button visuals, paired spinbox state, and live KV cache summary."""
@@ -715,6 +717,11 @@ class SettingsPage(QWidget):
             auto_seed=(self._is_active_vault_selected(target_vault) and config.is_vault_ready()),
         )
         self._sync_startup_notices_toggle()
+
+        # Capture a clean baseline only when loading the active Vault's saved config
+        # (skip when previewing another Vault's config.json via Browse...)
+        if cfg_dict is None and vault_dir is None:
+            self._saved_snapshot = self._build_snapshot()
 
     def _sync_format_preset_combo(self):
         """Selects the matching Model Turn Format preset if the current delimiters match one."""
@@ -955,8 +962,19 @@ class SettingsPage(QWidget):
         self.chat_combo.setEnabled(self._models_found and not is_server)
         self._update_effective_context_label()
 
-    def save_settings(self):
-        """Collects form values and emits `settings_saved` so the main window can apply them safely."""
+    def collect_settings(self) -> tuple[str, dict]:
+        """Collects and normalizes all persistable form values as (chosen_vault, new_config)."""
+        for spin in (
+            self.query_limit_spin,
+            self.chat_temp_spin,
+            self.insight_temp_spin,
+            self.entry_ctx_spin,
+            self.weekly_ctx_spin,
+            self.monthly_ctx_spin,
+            self.chat_ctx_spin,
+        ):
+            spin.interpretText()
+
         chosen_vault = self.vault_dir_input.text().strip() or config.DEFAULT_VAULT_DIR
 
         embed_to_save = self.embed_combo.currentText() if self._models_found else ""
@@ -987,8 +1005,8 @@ class SettingsPage(QWidget):
             "DB_QUERY_LIMIT": self.query_limit_spin.value(),
             "EMBED_MODEL_NAME": embed_to_save,
             "CHAT_MODEL_NAME": chat_to_save,
-            "CHAT_TEMPERATURE": self.chat_temp_spin.value(),
-            "INSIGHT_TEMPERATURE": self.insight_temp_spin.value(),
+            "CHAT_TEMPERATURE": round(self.chat_temp_spin.value(), 4),
+            "INSIGHT_TEMPERATURE": round(self.insight_temp_spin.value(), 4),
 
             # Active prompt preset & enabled Divination horizons
             "PROMPT_PRESET": prompt_preset_id,
@@ -1017,4 +1035,26 @@ class SettingsPage(QWidget):
             "SERVER_LAUNCH_CMD": self.server_cmd_input.text().strip(),
         }
 
+        return chosen_vault, new_config
+
+    def _build_snapshot(self) -> tuple[str, dict]:
+        """Builds a normalized comparison snapshot of the current Settings form values."""
+        chosen_vault, cfg = self.collect_settings()
+        norm_vault = os.path.abspath(os.path.expanduser(chosen_vault))
+        snapshot_cfg = dict(cfg)
+        if snapshot_cfg["MODELS_DIR"]:
+            snapshot_cfg["MODELS_DIR"] = os.path.abspath(
+                os.path.expanduser(snapshot_cfg["MODELS_DIR"])
+            )
+        return norm_vault, snapshot_cfg
+
+    def has_unsaved_changes(self) -> bool:
+        """Returns True if any persistable setting differs from the last loaded/saved state."""
+        if self._saved_snapshot is None:
+            return False
+        return self._build_snapshot() != self._saved_snapshot
+
+    def save_settings(self):
+        """Collects form values and emits `settings_saved` so the main window can apply them safely."""
+        chosen_vault, new_config = self.collect_settings()
         self.settings_saved.emit(chosen_vault, new_config)
